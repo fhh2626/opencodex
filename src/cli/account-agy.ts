@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../config/paths";
-import { baseScopedEnv } from "../adapters/coding-agent/turn";
+import { agyChildEnv } from "../adapters/agy-acp/env";
 import { resolveAgyBinary } from "../adapters/agy-acp/binary";
 import { profileLaunch, profileNames, profileRoot, removeProfile, requireProfileVersion, selectedName, selectProfile, signedInProfile, validProfileName } from "../adapters/agy-acp/profiles";
 
@@ -47,7 +47,7 @@ export function cmdAgyAccount(args: string[]): number {
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Run account sign-in in a local interactive terminal.");
     const binary = resolveAgyBinary();
     if (!binary) throw new Error("Install the Antigravity CLI first.");
-    const env = baseScopedEnv();
+    const env = agyChildEnv();
     requireProfileVersion(execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 10000, env }).trim());
     addProfile(root, name, dir => {
       const profile = profileLaunch(dir);

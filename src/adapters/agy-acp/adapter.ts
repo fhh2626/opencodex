@@ -17,7 +17,7 @@
  */
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig, OcxUsage } from "../../types";
 import type { IncomingMeta, ProviderAdapter } from "../base";
-import { baseScopedEnv } from "../coding-agent/turn";
+import { agyChildEnv } from "./env";
 import { getConfigDir } from "../../config/paths";
 import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import {
@@ -103,7 +103,7 @@ async function runVersion(
   try {
     workspace = await makeWorkspace();
     if (signal?.aborted || readAgyExecutable(binary)?.identity !== executable.identity) throw new Error("Version probe cancelled before spawn");
-    const probe = spawnChild(executable.path, ["--version"], { cwd: workspace.dir, env: childEnv(workspace) });
+    const probe = spawnChild(executable.path, ["--version"], { cwd: workspace.dir, env: agyChildEnv(workspace.tmp) });
     child = probe;
     let out: string | undefined = "";
     const exitCode = await new Promise<number | null | undefined>(resolve => {
@@ -148,11 +148,6 @@ async function runVersion(
     }
   }
   return signal?.aborted ? undefined : version;
-}
-
-function childEnv(workspace: TurnWorkspace): Record<string, string> {
-  // A scoped allowlist, never the proxy's environment: no provider, admin or API credentials.
-  return { ...baseScopedEnv(), NO_COLOR: "1", TMPDIR: workspace.tmp, TEMP: workspace.tmp, TMP: workspace.tmp };
 }
 
 function wireModelId(modelId: string): string {
@@ -273,7 +268,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     }
     let child: AgyAcpChild;
     try {
-      child = spawnChild(turn.binary, [...AGY_ACP_ARGS, ...profile.args], { cwd: workspace.dir, env: { ...childEnv(workspace), ...profile.env } });
+      child = spawnChild(turn.binary, [...AGY_ACP_ARGS, ...profile.args], { cwd: workspace.dir, env: { ...agyChildEnv(workspace.tmp), ...profile.env } });
     } catch {
       await cleanup(workspace);
       emit(failure("agy_acp_unavailable", AGY_INSTALL_HINT));

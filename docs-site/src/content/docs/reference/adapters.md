@@ -1131,6 +1131,8 @@ Ultrafast row.
 Protocol v1 (newline-delimited JSON-RPC on stdio).
 **Auth:** none in OpenCodex; the CLI owns its Google sign-in.
 
+The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (including lowercase) from the process that launches it. Set them in the OpenCodex service environment if you run it as a service. `ALL_PROXY` fills in a missing scheme-specific proxy. This applies to model requests, model discovery and `ocx account agy add`.
+
 - `runTurn` only: each turn starts a private CLI process and opens or resumes an ACP session.
   The model and thinking level are selected through the options the CLI advertises; the selected Gemini model must be
   confirmed before the prompt and stay selected during it, or the turn fails closed.

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { TRANSLATOR_MAX_CALL_ARGUMENT_BYTES } from "../../src/lib/translator-budget";
 import { createAgyAcpAdapter, AGY_ACP_ARGS, type AgyAcpDeps } from "../../src/adapters/agy-acp/adapter";
+import { agyChildEnv } from "../../src/adapters/agy-acp/env";
 import { clearAgyVersionCacheForTests } from "../../src/adapters/agy-acp/binary";
 import {
   MAX_ACP_IMAGE_ENCODED_BYTES,
@@ -892,6 +893,37 @@ describe("agy acp turn", () => {
     expect(h.env.TMPDIR).toBe("/tmp/ocx-agy-acp-test/.tmp");
     expect(Object.values(h.env).join("\n")).not.toContain("admin-secret-should-not-leak");
     expect(h.removed).toBe(true);
+  });
+
+  test("agy forwards only proxy settings, preserves bypasses and uses ALL_PROXY only for missing schemes", () => {
+    const env = agyChildEnv(undefined, { https_proxy: "http://localhost:8801", ALL_PROXY: "socks5://localhost:8802",
+      no_proxy: "localhost,.example.org", OPENCODEX_ADMIN_AUTH_TOKEN: "excluded" });
+    expect(env.https_proxy).toBe("http://localhost:8801");
+    expect(env.HTTPS_PROXY).toBeUndefined();
+    expect(env.HTTP_PROXY).toBe(env.ALL_PROXY);
+    expect(env.no_proxy).toBe("localhost,.example.org");
+    expect(env.OPENCODEX_ADMIN_AUTH_TOKEN).toBeUndefined();
+    const direct = agyChildEnv(undefined, {});
+    expect(direct.HTTPS_PROXY).toBeUndefined(); expect(direct.HTTP_PROXY).toBeUndefined();
+  });
+
+  test("the spawned ACP child falls back past a blank scheme proxy and receives the bypass list", async () => {
+    const keys = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"];
+    const saved = keys.map(key => process.env[key]);
+    const proxy = "http://127.0.0.1:8802";
+    try {
+      for (const key of keys) delete process.env[key];
+      process.env.HTTPS_PROXY = "  ";
+      process.env.ALL_PROXY = ` ${proxy} `;
+      process.env.NO_PROXY = "localhost,.example.org";
+      const h = await run(script());
+      expect(terminal(h)).toMatchObject([{ type: "done" }]);
+      expect(h.env.HTTPS_PROXY).toBe(proxy);
+      expect(h.env.NO_PROXY).toBe("localhost,.example.org");
+    } finally {
+      for (const key of keys) delete process.env[key];
+      keys.forEach((key, i) => { if (saved[i] !== undefined) process.env[key] = saved[i]; });
+    }
   });
 
   test("refuses an unsupported effort before starting ACP", async () => {
