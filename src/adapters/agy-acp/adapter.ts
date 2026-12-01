@@ -1,5 +1,5 @@
 /**
- * Antigravity CLI over the Agent Client Protocol (`agy acp`): one ACP session per turn (plan 080).
+ * Antigravity CLI over the Agent Client Protocol (`agy acp`): one private child per turn.
  *
  * The official binary owns its own sign-in; this adapter never reads, stores or forwards a Google
  * credential. One account (the CLI's), no rotation, local requests only, Gemini and Claude models only, and
@@ -22,7 +22,7 @@ import { getConfigDir } from "../../config/paths";
 import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import {
   ACP_AUTH_REQUIRED, MAX_ACP_LINE_BYTES, MAX_ACP_TOTAL_BYTES, acpSystemText, acpTerminal, acpUpdateToEvents,
-  acpPromptBlocks, UnsupportedAcpMedia, classifyFrame, initializeFrame, mapAcpUsage, methodNotFoundFrame, permissionCancelledFrame,
+  acpPromptBlocks, AcpPromptTooLarge, UnsupportedAcpMedia, classifyFrame, initializeFrame, mapAcpUsage, methodNotFoundFrame, permissionCancelledFrame,
   sessionCancelFrame, sessionNewFrame, sessionPromptFrame, setConfigOptionFrame, type AcpFailureCode, type JsonRpcId,
 } from "./acp";
 import {
@@ -31,7 +31,8 @@ import {
 } from "./options";
 import { AGY_ACP_MIN_VERSION, AGY_INSTALL_HINT, MAX_AGY_VERSION_OUTPUT_LENGTH, probeAgyVersion, readAgyExecutable, resolveAgyBinary, type AgyVersionProbe } from "./binary";
 import { AgyAcpCleanupError, AgyAcpTreeCleanupError, agySpawnCreatedNoProcess, createTurnWorkspace, defaultAgyAcpSpawn, reapProcessTree, type AgyAcpChild, type AgyAcpSpawn, type TurnWorkspace } from "./process";
-import { selectedLaunch } from "./profiles";
+import { agyCatalogSelection, launchForProfile } from "./profiles";
+import { nativeContinuation } from "./continuation";
 import { AcpTurnOutput } from "./output-redaction";
 import { stageClientTools } from "./client-tools";
 import { agyAcpPolicyRefusal } from "./policy";
@@ -245,7 +246,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           }
           version = refreshed;
         }
-        await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted });
+        await driveTurn({ version: version.version, binary: executable.path, executableIdentity: executable.identity, tools, workspace, parsed, incoming, emit, requested, thoughtWanted });
       } catch (error) {
         if (!(error instanceof AgyAcpCleanupError)) throw error;
         emit({ type: "error", status: 502, errorType: "upstream_error", code: "agy_acp_protocol", message: error.message });
@@ -254,13 +255,17 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
   };
 
   async function driveTurn(turn: {
-    version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
+    version: string; executableIdentity: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
     emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
   }): Promise<void> {
     const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted } = turn;
-    let profile: ReturnType<typeof selectedLaunch>;
+    let profile: ReturnType<typeof launchForProfile>;
+    let profileScope: string;
     try {
-      profile = selectedLaunch(turn.version);
+      const selection = agyCatalogSelection();
+      if (!selection) throw new Error("No account selected");
+      profile = launchForProfile(selection.name, turn.version);
+      profileScope = selection.authority;
     } catch {
       await cleanup(workspace);
       emit(failure("agy_acp_unavailable", "Check the selected account with ocx account agy list and use agy 1.5.18+ for named accounts."));
@@ -275,12 +280,16 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       return;
     }
 
-    type Pending = "initialize" | "session/new" | "set_model" | "set_thought" | "prompt";
+    type Pending = "initialize" | "session/new" | "session/resume" | "set_model" | "set_thought" | "prompt";
     const outstanding = new Map<JsonRpcId, Pending>();
     let nextId = 1;
     let settled = false;
     let spawnFailed = false;
     let sessionId: string | undefined;
+    let continuation: ReturnType<typeof nativeContinuation>;
+    let resumeId: string | undefined;
+    let resumed = false;
+    let resumeConfig: unknown;
     let systemOnSession = false;
     let allowsImage = false;
     let state: AcpConfigOption[] = [];
@@ -340,6 +349,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           if (terminal.type === "done" && terminal.stopReason === "tool_use") {
             for (const event of pendingTool?.events ?? []) emit(event);
           }
+          if (terminal.type === "done" && !terminal.stopReason && sessionId) continuation?.commit(sessionId);
           emit(terminal);
         }
         if (refusal) rejectTurn(refusal.error);
@@ -419,7 +429,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       if (!checkSelectedModel() || !checkSelectedThinking()) return;
       const refuse = (error: unknown): void => finish(undefined, false, { error });
       try {
-        const prompt = acpPromptBlocks(parsed, !systemOnSession, systemOnSession ? undefined : tools.instruction);
+        const input = resumed ? { ...parsed, context: { ...parsed.context, messages: parsed.context.messages.slice(continuation!.start) } } : parsed;
+        const prompt = acpPromptBlocks(input, !resumed && !systemOnSession, resumed || systemOnSession ? undefined : tools.instruction);
         if (!allowsImage && prompt.some(block => block.type === "image")) {
           return finish(invalidRequest("unsupported_input_modality", "This ACP session did not advertise image input."));
         }
@@ -452,31 +463,54 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         const sending = permit?.execute ? permit.execute(dispatch) : dispatch();
         void sending.catch(refuse).finally(() => permit?.release());
       } catch (error) {
+        if (error instanceof AcpPromptTooLarge) return finish(invalidRequest("agy_acp_input_too_large", error.message));
         if (error instanceof UnsupportedAcpMedia) return finish(invalidRequest("unsupported_input_modality", error.message));
         refuse(error);
       }
     }
 
+    function newSession(): void {
+      resumeId = undefined;
+      const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
+      request("session/new", id => sessionNewFrame(id, workspace.dir, systemOnSession ? system : undefined, tools.servers));
+    }
+
     function onReply(kind: Pending, result: unknown, error: { code?: unknown } | undefined): void {
       if (error) {
         if (error.code === ACP_AUTH_REQUIRED) return fail("agy_login_required");
+        // No prompt has been sent yet. Only setup may fall back to replay.
+        if (kind === "session/resume") return newSession();
         const code = typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : undefined;
         return fail("agy_acp_protocol", `${kind} failed${code !== undefined ? `, code ${code}` : ""}`);
       }
       const r = result && typeof result === "object" ? result as Record<string, unknown> : {};
       if (kind === "initialize") {
         if (r.protocolVersion !== 1) return fail("agy_acp_protocol", "initialize: unsupported protocol version");
-        const caps = r.agentCapabilities as { promptCapabilities?: { image?: boolean }; sessionCapabilities?: { systemPrompt?: unknown } } | undefined;
+        const caps = r.agentCapabilities as { promptCapabilities?: { image?: boolean }; sessionCapabilities?: { systemPrompt?: unknown; resume?: unknown } } | undefined;
         allowsImage = caps?.promptCapabilities?.image === true;
         const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
         systemOnSession = !!system && !!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object";
-        request("session/new", id => sessionNewFrame(id, workspace.dir, systemOnSession ? system : undefined, tools.servers));
+        const resume = caps?.sessionCapabilities?.resume;
+        if (resume && typeof resume === "object" && !Array.isArray(resume)) {
+          continuation = nativeContinuation(parsed, [incoming.providerName, provider.baseUrl, profileScope,
+            turn.executableIdentity, systemOnSession, tools.instruction, tools.required]);
+          resumeId = continuation?.take();
+        }
+        if (!resumeId) return newSession();
+        request("session/resume", id => ({ jsonrpc: "2.0", id, method: "session/resume",
+          params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
         return;
       }
-      if (kind === "session/new") {
-        if (typeof r.sessionId !== "string" || !r.sessionId) return fail("agy_acp_protocol", "session/new: no session");
-        sessionId = r.sessionId;
-        const initialState = parseConfigOptions(r.configOptions);
+      if (kind === "session/new" || kind === "session/resume") {
+        const initialState = parseConfigOptions(r.configOptions ?? (kind === "session/resume" ? resumeConfig : undefined));
+        if (kind === "session/resume") {
+          if (!resumeId || (r.sessionId !== undefined && r.sessionId !== resumeId) || !initialState) return newSession();
+          resumed = true;
+          sessionId = resumeId;
+        } else {
+          if (typeof r.sessionId !== "string" || !r.sessionId) return fail("agy_acp_protocol", "session/new: no session");
+          sessionId = r.sessionId;
+        }
         if (!initialState) return fail("agy_acp_unsupported_selection");
         state = initialState;
         const proof = proveModel(state, "initial", requested);
@@ -590,6 +624,11 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       }
       if (frame.method !== "session/update") return;
       const params = frame.params as { sessionId?: unknown; update?: Record<string, unknown> } | undefined;
+      // Some agents advertise the restored selector in a notification before the resume reply.
+      // Ignore all history/output notifications during setup; they do not belong to this turn.
+      if (!sessionId && resumeId && params?.sessionId === resumeId && params.update?.sessionUpdate === "config_option_update") {
+        resumeConfig = params.update.configOptions;
+      }
       if (!sessionId || params?.sessionId !== sessionId) return;
       const update = params.update;
       if (!update || typeof update !== "object") return;
@@ -607,6 +646,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           emit(event);
           continue;
         }
+        if (event.type === "text_delta") continuation?.text(event.text);
+        else continuation?.thought(event.thinking);
         if (!output.push(event.type, event.type === "text_delta" ? event.text : event.thinking)) emit({ type: "heartbeat" });
       }
     }

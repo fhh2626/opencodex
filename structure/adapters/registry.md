@@ -104,8 +104,7 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   A frame handling error fails the current turn through the usual child cleanup.
   Updates are tracked by call ID so a same-batch failure or non-permission cancellation drops a pending call.
   Inline user and tool-result images require ACP image capability and enforce per-image and aggregate
-  encoded byte limits before sending `session/prompt`. Text replay under pressure keeps
-  the latest request, preceding proposal and paired tool result within the prompt limit.
+  encoded byte limits before sending `session/prompt`. If `session/resume` is advertised, `continuation.ts` consumes a caller/thread-, profile-, executable-, config- and transcript-bound checkpoint before resuming in the new workspace. Ordinary user follow-ups send only their new user/developer messages after fresh selector proof. Checkpoints are process-local, single-use and bounded to 256 entries with a 15-minute lifetime; an unidentified loopback WebSocket needs its own live replay scope. Tool handoffs, edited histories and missing checkpoints replay. A failed resume can fall back before inference, never after the prompt. Replay budgets text by UTF-8 bytes, preserves mandatory instructions intact, groups tool calls with results, and marks omissions.
   Selection errors use fixed text. Answer and reasoning
   deltas each pass through a bounded streaming redactor for minted OpenCodex credentials, Bearer values,
   OAuth token fields, and token-shaped JWT and API-key strings. Long values stay masked across frames.

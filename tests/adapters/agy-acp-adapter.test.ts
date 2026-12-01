@@ -14,11 +14,13 @@ import { clearAgyVersionCacheForTests } from "../../src/adapters/agy-acp/binary"
 import {
   MAX_ACP_IMAGE_ENCODED_BYTES,
   MAX_ACP_LINE_BYTES,
-  MAX_ACP_PROMPT_CHARS,
+  MAX_ACP_PROMPT_BYTES,
   MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES,
 } from "../../src/adapters/agy-acp/acp";
 import { AgyAcpTreeCleanupError, createTurnWorkspace, reapProcessTree, type AgyAcpChild } from "../../src/adapters/agy-acp/process";
 import * as windowsAcl from "../../src/lib/windows-secret-acl";
+import { parseRequest } from "../../src/responses/parser";
+import { mintConnectionReplayScope } from "../../src/responses/state/connection-scope";
 import { runWithRequestPeer } from "../../src/lib/request-peer-scope";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -1220,18 +1222,122 @@ describe("host tools and multimodal replay", () => {
     expect(result.sent.find(frame => frame.id === 101)?.result.outcome.outcome).toBe("cancelled");
   });
 
-  test("long latest user input keeps its inline images in order and checks vision capability", async () => {
+  test("latest user input retains its images intact or fails before sending", async () => {
     const request = parsed();
-    const large = { type: "text" as const, text: "x".repeat(MAX_ACP_PROMPT_CHARS) };
+    const large = { type: "text" as const, text: "x".repeat(MAX_ACP_PROMPT_BYTES / 3) };
     const images = ["AQ==", "Ag=="].map(data => ({ type: "image" as const, imageUrl: "data:image/png;base64," + data }));
     request.context.messages = [{ role: "user", timestamp: 0, content: [large, ...images, large] }];
     const result = await run(script(undefined, { image: true }), { parsed: request });
     const blocks = result.sent.find(frame => frame.method === "session/prompt")!.params.prompt as Frame[];
     expect(blocks.filter(block => block.type === "image").map(block => block.data)).toEqual(["AQ==", "Ag=="]);
-    expect(blocks.map(block => block.text ?? "").join("").length).toBeLessThanOrEqual(MAX_ACP_PROMPT_CHARS);
+    expect(Buffer.byteLength(blocks.map(block => block.text ?? "").join(""))).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
     const unsupported = await run(script(), { parsed: request });
     expect(errorCode(unsupported)).toBe("unsupported_input_modality");
     expect(methods(unsupported)).not.toContain("session/prompt");
+  });
+
+  test("UTF-8 replay drops old history before touching the current instruction", async () => {
+    const current = "中🙂".repeat(14_000) + "MIDDLE INSTRUCTION" + "界".repeat(30_000);
+    const request = parsed();
+    request.context.messages = [{ role: "user", content: "old".repeat(15_000), timestamp: 0 },
+      { role: "assistant", content: [{ type: "text", text: "old proposal" }], timestamp: 1 },
+      { role: "user", content: current, timestamp: 2 }];
+    const result = await run(script(), { parsed: request });
+    const text = result.sent.find(f => f.method === "session/prompt")!.params.prompt[0].text;
+    expect(text).toContain("1 message blocks omitted");
+    expect(text).toEndWith(current);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+    request.context.messages = [{ role: "user", content: current + "🙂".repeat(4000), timestamp: 3 }];
+    const rejected = await run(script(), { parsed: request });
+    expect(errorCode(rejected)).toBe("agy_acp_input_too_large");
+    expect(methods(rejected)).not.toContain("session/prompt");
+  });
+
+  test.each([false, true])("parsed reasoning and multiple current inputs resume only an unchanged answer (edited: %s)", async edited => {
+    const owner = { _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" };
+    const model = "gemini-3.8-flash";
+    const input = [{ role: "user", content: "first" }];
+    const agent = script((frame, api, state) => {
+      if (frame.method === "initialize") api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+      else if (frame.method === "session/resume") api.reply(frame.id, { configOptions: state.config });
+      else return;
+      return true;
+    });
+    expect(terminal(await run(agent, { parsed: Object.assign(parseRequest({ model, input }), owner) }))).toMatchObject([{ type: "done" }]);
+    const next = Object.assign(parseRequest({ model, input: [...input,
+      { type: "reasoning", summary: [{ type: "summary_text", text: edited ? "edited" : "thinking" }] },
+      { role: "assistant", content: [{ type: "output_text", text: "hello" }] },
+      { role: "user", content: "limit the scope" }, { role: "user", content: "continue" }] }), owner);
+    const result = await run(agent, { parsed: next });
+    expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    expect(methods(result).includes("session/resume")).toBe(!edited);
+    if (!edited) expect(result.sent.find(f => f.method === "session/prompt")!.params.prompt).toEqual([
+      { type: "text", text: "[User]\nlimit the scope\n\n[User]\ncontinue" },
+    ]);
+  });
+
+  test("cannot omit a sibling instruction from a multi-message user turn", async () => {
+    const req = parsed();
+    req.context.messages = [{ role: "user", timestamp: 1, content: "a".repeat(MAX_ACP_PROMPT_BYTES - 30) },
+      { role: "user", timestamp: 2, content: "second instruction" }];
+    const result = await run(script(), { parsed: req });
+    expect(errorCode(result)).toBe("agy_acp_input_too_large");
+    expect(methods(result)).not.toContain("session/prompt");
+  });
+
+  test.each([0, 4])("images in omitted history do not consume outgoing image budgets (+%d bytes)", async extra => {
+    const req = parsed();
+    const image = { type: "image" as const, imageUrl: "data:image/png;base64," + "A".repeat(4 * 1024 * 1024) };
+    req.context.messages = [{ role: "user", timestamp: 1, content: [{ ...image, imageUrl: image.imageUrl + "A".repeat(extra) },
+      { type: "text", text: "x".repeat(MAX_ACP_PROMPT_BYTES) }] },
+      { role: "assistant", timestamp: 2, content: [{ type: "text", text: "OK" }] }, { role: "user", timestamp: 3, content: [image] }];
+    const result = await run(script(undefined, { image: true }), { parsed: req });
+    expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    expect(result.sent.find(f => f.method === "session/prompt")!.params.prompt.filter((b: Frame) => b.type === "image")).toHaveLength(1);
+  });
+
+  test.each(["continue", "fork", "other owner", "no owner", "same socket", "new socket", "expired upstream", "missing config", "config notification", "auth error"])("native resume: %s", async mode => {
+    const opts = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    if (mode.endsWith("socket")) {
+      delete opts._admissionPrincipalId;
+      opts._agyAcpSocketScope = mintConnectionReplayScope(opts._codexOwnThreadId);
+    }
+    const agent = script((frame, api, state) => {
+      if (frame.method === "initialize") {
+        api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+      } else if (frame.method === "session/resume") {
+        expect(frame.params.sessionId).toBe("s1");
+        if (mode === "expired upstream") api.error(frame.id, -32602, "gone");
+        else if (mode === "auth error") api.error(frame.id, -32000, "auth");
+        else if (mode === "config notification") {
+          api.notify({ sessionUpdate: "config_option_update", configOptions: state.config });
+          api.reply(frame.id, {});
+        } else api.reply(frame.id, mode === "missing config" ? {} : { configOptions: state.config });
+      } else return;
+      return true;
+    });
+    expect(terminal(await run(agent, { parsed: opts }))).toMatchObject([{ type: "done" }]);
+    opts.context.messages.push({ role: "assistant", content: [{ type: "text", text: mode === "fork" ? "different" : "hello" }], timestamp: 1 },
+      { role: "user", content: "next", timestamp: 2 });
+    if (mode === "other owner") opts._admissionPrincipalId = "another";
+    if (mode === "no owner") delete opts._admissionPrincipalId;
+    if (mode === "new socket") opts._agyAcpSocketScope = mintConnectionReplayScope(opts._codexOwnThreadId);
+    const second = await run(agent, { parsed: opts });
+    const prompts = second.sent.filter(f => f.method === "session/prompt");
+    if (mode === "auth error") {
+      expect(errorCode(second)).toBe("agy_login_required"); expect(prompts).toHaveLength(0); return;
+    }
+    expect(terminal(second)).toMatchObject([{ type: "done" }]);
+    expect(prompts).toHaveLength(1);
+    expect(methods(second).includes("session/resume")).toBe(!["fork", "other owner", "no owner", "new socket"].includes(mode));
+    if (["continue", "same socket", "config notification"].includes(mode)) {
+      expect(methods(second)).not.toContain("session/new");
+      expect(prompts[0]!.params.prompt).toEqual([{ type: "text", text: "[User]\nnext" }]);
+      const repeat = await run(agent, { parsed: opts });
+      expect(methods(repeat)).not.toContain("session/resume");
+    } else {
+      expect(methods(second)).toContain("session/new"); expect(prompts[0]!.params.prompt[0].text).toContain("hi there");
+    }
   });
 
   test("a session can request only the exact tool names advertised for this turn", async () => {
@@ -1262,6 +1368,22 @@ describe("host tools and multimodal replay", () => {
     expect(result.events.some(event => event.type === "tool_call_start")).toBe(false);
   });
 
+  test("large tool results preserve inline images, UTF-8 text and exit status in order", async () => {
+    const req = parsed();
+    const text = { type: "text" as const, text: "🙂中".repeat(32_000) };
+    const image = (data: string) => ({ type: "image" as const, imageUrl: "data:image/png;base64," + data });
+    req.context.messages.push({ role: "assistant", timestamp: 1, content: [{ type: "toolCall", id: "r", name: "render", arguments: {} }] },
+      { role: "toolResult", toolCallId: "r", toolName: "render", isError: false, timestamp: 2,
+        content: [image("AQ=="), text, image("Ag=="), text, image("Aw=="), { type: "text", text: "exit 0" }] });
+    const result = await run(script(undefined, { image: true }), { parsed: req });
+    expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    const blocks = result.sent.find(f => f.method === "session/prompt")!.params.prompt as Frame[];
+    expect(blocks.filter(b => b.type === "image").map(b => b.data)).toEqual(["AQ==", "Ag==", "Aw=="]);
+    const sent = blocks.map(b => b.text ?? "").join("");
+    expect(sent).toContain("tool output omitted"); expect(sent).toContain("exit 0"); expect(sent).not.toContain("\uFFFD");
+    expect(Buffer.byteLength(sent)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
+  });
+
   test("large tool output retains the scope, confirmation, call identity and final result", async () => {
     const request = parsed();
     request.context.messages = [
@@ -1270,11 +1392,11 @@ describe("host tools and multimodal replay", () => {
       { role: "user", content: "Go ahead.", timestamp: 0 },
       { role: "assistant", content: [{ type: "toolCall", name: "test_delta", id: "result-1", arguments: {} }], timestamp: 0 },
       { role: "toolResult", toolName: "test_delta", toolCallId: "result-1", isError: false, timestamp: 0,
-        content: "start of output\n" + "a".repeat(MAX_ACP_PROMPT_CHARS * 2) + "\n3 tests passed" },
+        content: "start of output\n" + "a".repeat(MAX_ACP_PROMPT_BYTES * 2) + "\n3 tests passed" },
     ];
     const result = await run(script(), { parsed: request });
     const text = result.sent.find(frame => frame.method === "session/prompt")?.params.prompt[0].text;
-    expect(text.length).toBeLessThanOrEqual(MAX_ACP_PROMPT_CHARS);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
     const markers = ["Fix delta.", "I will edit and test.", "Go ahead.", "[call test_delta id=result-1]", "[result id=result-1]", "3 tests passed"];
     let end = 0;
     for (const marker of markers) {

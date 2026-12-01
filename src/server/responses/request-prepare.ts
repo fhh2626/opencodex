@@ -574,6 +574,9 @@ export async function prepareResponsesRequest(
     if (options.directRequest) parsed = options.directRequest.decode(parsed);
     parsed._nativeReasoningRetention = resolveNativeReasoningRetention(config);
     parsed._admissionPrincipalId = replayPrincipal;
+    if (!replayPrincipal && options.inboundTransport === "websocket" && options.admission?.kind === "loopback") {
+      parsed._agyAcpSocketScope = options.replayScope;
+    }
     // Capture before route rewrites or hosted sidecars can add tools; replayed catalogs are history.
     // Direct decoders already own current function names (including legacy Chat functions).
     // Project only those names; bridging the conversation would retain its reasoning twice.
@@ -1378,6 +1381,7 @@ export async function prepareResponsesRequest(
             "_cursorClientThreadId",
             "_reasoningReplayScope",
             "_admissionPrincipalId",
+            "_agyAcpSocketScope",
             "_nativeReasoningRetention",
             "_cursorIsolateConversation",
             "_codexNewHistory",

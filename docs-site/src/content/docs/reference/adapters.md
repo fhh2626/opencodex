@@ -1131,13 +1131,11 @@ Ultrafast row.
 Protocol v1 (newline-delimited JSON-RPC on stdio).
 **Auth:** none in OpenCodex; the CLI owns its Google sign-in.
 
-- `runTurn` only: one ACP session per turn (`initialize`, `session/new`, `session/set_config_option`, `session/prompt`).
+- `runTurn` only: each turn starts a private CLI process and opens or resumes an ACP session.
   The model and thinking level are selected through the options the CLI advertises; the selected Gemini model must be
   confirmed before the prompt and stay selected during it, or the turn fails closed.
-- The conversation is flattened into one text prompt; system text travels on `session/new` when the CLI advertises
-  system prompt support. The flattened prompt keeps the newest 200,000 characters and adds a `[truncated]` marker
-  when it cuts older text. When the CLI lacks separate system prompt support, the system block is prepended to the
-  flattened prompt and can be partly or wholly truncated.
+- When the CLI advertises `session/resume`, an ordinary user follow-up sends only the newly appended messages if the caller, thread, settings and preceding transcript match a completed turn. OpenCodex keeps these checkpoints in memory for up to 15 minutes. An unidentified loopback caller can continue only on the same scoped WebSocket. Tool results and requests without a matching checkpoint use history replay.
+- A fresh session sends system instructions separately when supported. Replayed prompt text has a local budget of 200,000 UTF-8 bytes. The latest user message stays intact; a note in the replay gives the number of omitted message blocks. If the required instructions alone do not fit, the request fails with `agy_acp_input_too_large`. The CLI may impose a separate limit of its own.
 - Permission requests are answered `cancelled`, file system and terminal requests from the CLI are not executed, and
   errors carry fixed text: the CLI's stderr and its error messages are never returned.
 - OpenCodex scans answer and reasoning text for supported credential patterns, including values split across ACP frames.
