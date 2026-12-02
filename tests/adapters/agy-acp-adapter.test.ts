@@ -1268,8 +1268,27 @@ describe("host tools and multimodal replay", () => {
     expect(methods(unsupported)).not.toContain("session/prompt");
   });
 
+  test("fresh replay keeps the latest sentence inside the CLI generation-record prefix", async () => {
+    const request = parsed();
+    const lastSentence = "只回复最终核对词：蓝色云雀。";
+    request.context.messages = [
+      { role: "user", timestamp: 0, content: "history ".repeat(22_400) },
+      { role: "assistant", timestamp: 1, content: [{ type: "toolCall", name: "read", id: "r", arguments: {} }] },
+      { role: "toolResult", timestamp: 2, toolName: "read", toolCallId: "r", isError: false, content: "旧".repeat(6_200) },
+      { role: "user", timestamp: 3, content: lastSentence },
+    ];
+    const result = await run(script(), { parsed: request });
+    const text = result.sent.find(f => f.method === "session/prompt")!.params.prompt.map((b: Frame) => b.text).join("");
+    // Independent observed limits, not derived from the constant under test. Include CLI wrapper bytes.
+    const recorded = Buffer.from("w".repeat(418) + text).subarray(0, 191_998);
+    expect(recorded.includes(Buffer.from(lastSentence))).toBe(true);
+    expect(text).toEndWith(lastSentence);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(180_000);
+    expect(text).toContain("[History shortened:");
+  });
+
   test("UTF-8 replay drops old history before touching the current instruction", async () => {
-    const current = "中🙂".repeat(14_000) + "MIDDLE INSTRUCTION" + "界".repeat(30_000);
+    const current = "中🙂".repeat(13_000) + "MIDDLE INSTRUCTION" + "界".repeat(27_000);
     const request = parsed();
     request.context.messages = [{ role: "user", content: "old".repeat(15_000), timestamp: 0 },
       { role: "assistant", content: [{ type: "text", text: "old proposal" }], timestamp: 1 },

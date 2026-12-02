@@ -1,5 +1,5 @@
-/** Local budget for prompt text, independent of the ACP JSON frame and encoded image limits. */
-export const MAX_ACP_PROMPT_BYTES = 200_000;
+/** Leave room for CLI wrapping below the observed ~192,000-byte generation-record prefix. */
+export const MAX_ACP_PROMPT_BYTES = 180_000;
 export class AcpPromptTooLarge extends Error {
   constructor() { super("The current instructions or required tool exchange exceed the ACP text budget. Shorten the input and try again."); }
 }
