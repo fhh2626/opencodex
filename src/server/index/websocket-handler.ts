@@ -350,6 +350,8 @@ export function createWebsocketHandler(
           const baseHeaders = ws.data.headers ?? new Headers();
           const fwd = new Headers({ "content-type": "application/json" });
           baseHeaders.forEach((value, key) => fwd.set(key, value));
+          // Consent at upgrade applies to the first inference frame only.
+          baseHeaders.delete("x-opencodex-agy-new-session");
           // A Remote Link socket hands the pipeline the create it parsed (#8600): serializing it into the request and
           // parsing it back would hold two more request-sized copies for the turn. Local sockets keep the request body.
           // turnBody is a shallow copy: preparation's in-place edits to nested input reach frame.input too, which the

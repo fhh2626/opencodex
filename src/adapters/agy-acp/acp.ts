@@ -114,7 +114,7 @@ export function acpSystemText(parsed: OcxParsedRequest): string {
  * multi-message history on session/prompt. System text is included only when the CLI did not
  * advertise `sessionCapabilities.systemPrompt` (then it travels on session/new instead, never both).
  */
-export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean, imagePattern?: RegExp, budget = MAX_ACP_PROMPT_BYTES): string {
+export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean, imagePattern?: RegExp, budget = MAX_ACP_PROMPT_BYTES, requireAll = false): string {
   const messages = parsed.context.messages;
   const latestUser = messages.findLastIndex(message => message.role === "user");
   const userTurnStart = messages.slice(0, latestUser).findLastIndex(m => m.role === "assistant" || m.role === "toolResult") + 1;
@@ -128,7 +128,7 @@ export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean,
   const priorUser = before.findLastIndex(m => m.role === "user");
   const priorReply = before.findLastIndex(m => m.role === "assistant" && m.content.some(p => p.type === "text"));
   for (const [index, message] of messages.entries()) {
-    const required = (message.role === "user" && index >= userTurnStart) || index === messages.length - 1 || message.role === "developer";
+    const required = requireAll || (message.role === "user" && index >= userTurnStart) || index === messages.length - 1 || message.role === "developer";
     const anchor = index === priorUser || index === priorReply;
     if (message.role === "toolResult") {
       const body = typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
@@ -163,7 +163,7 @@ const VALID_ACP_IMAGE_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 /** Preserve the transcript positions of images, including MCP tool results.
  * Compact text with the existing history policy before substituting image bytes.
  */
-export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean, prefix?: string): AcpPromptBlock[] {
+export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean, prefix?: string, requireAll = false): AcpPromptBlock[] {
   const images: string[] = [];
   let totalImageBytes = 0;
   const marker = crypto.randomUUID();
@@ -180,7 +180,7 @@ export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean
   });
   const pattern = new RegExp(marker + "(\\d+)" + marker, "g");
   const text = buildAcpPrompt({ ...parsed, context: { ...parsed.context, messages } }, includeSystem, images.length ? pattern : undefined,
-    MAX_ACP_PROMPT_BYTES - (prefix ? Buffer.byteLength(prefix) + 2 : 0));
+    MAX_ACP_PROMPT_BYTES - (prefix ? Buffer.byteLength(prefix) + 2 : 0), requireAll);
   const blocks: AcpPromptBlock[] = [];
   if (prefix) blocks.push({ type: "text", text: prefix + "\n\n" });
   let offset = 0;

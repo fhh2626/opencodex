@@ -11,7 +11,7 @@ import type { AdmissionLease } from "../lib/admission";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
 import type { OcxConfig } from "../types";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
-import type { DataPlaneAdmission } from "./auth-cors";
+import { resolveContextPrincipal, type DataPlaneAdmission } from "./auth-cors";
 import { handleChatCompletions } from "./chat-completions";
 import type { NativeFinalLog } from "./native-final-log";
 import type { RequestLogContext } from "./request-log";
@@ -40,6 +40,8 @@ export function handleNativeChat(
   linkRequestSessionLane(req, internal);
   return handleChatCompletions(internal, config, logCtx, {
     ...ids, suppressProtocolTrace: true, agyAcpUnattendedHttpTurn,
+    replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, ids.admission) },
+    agyAcpExplicitNew: req.headers.get("x-opencodex-agy-new-session") === "true",
   });
 }
 

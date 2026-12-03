@@ -21,7 +21,7 @@ import {
 import { AgyAcpTreeCleanupError, createTurnWorkspace, reapProcessTree, type AgyAcpChild } from "../../src/adapters/agy-acp/process";
 import * as windowsAcl from "../../src/lib/windows-secret-acl";
 import { parseRequest } from "../../src/responses/parser";
-import { mintConnectionReplayScope } from "../../src/responses/state/connection-scope";
+import { newSessionLease, openAgySessionStore } from "../../src/adapters/agy-acp/continuation";
 import { runWithRequestPeer } from "../../src/lib/request-peer-scope";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -71,6 +71,8 @@ function parsed(overrides: Partial<OcxParsedRequest> = {}, reasoning?: string): 
     ...overrides,
   } as unknown as OcxParsedRequest;
 }
+
+let sessionHome: string | undefined;
 
 interface Harness { events: AdapterEvent[]; sent: Frame[]; spawned: number; probed: number; args: string[]; env: Record<string, string>; cwd: string; removed: boolean }
 
@@ -128,6 +130,7 @@ async function run(agent: ReturnType<typeof script>, opts: {
     probeVersion: async () => { h.probed++; return { ok: true, version: "1.5.3" }; },
     createWorkspace: async () => ({ dir: "/tmp/ocx-agy-acp-test", tmp: "/tmp/ocx-agy-acp-test/.tmp", remove: async () => { h.removed = true; } }),
     reap: async () => {},
+    openSessionStore: () => openAgySessionStore(sessionHome ??= mkdtempSync(join(tmpdir(), "ocx-agy-test-sessions-"))),
     spawn: (_binary, args, options) => {
       h.spawned++; h.args = args; h.env = options.env; h.cwd = options.cwd;
       const child = new FakeChild();
@@ -137,8 +140,16 @@ async function run(agent: ReturnType<typeof script>, opts: {
     },
     ...opts.deps,
   });
-  const go = () => adapter.runTurn!(opts.parsed ?? parsed(), {
-    headers: opts.headers ?? new Headers(),
+  const request = { ...(opts.parsed ?? parsed()) };
+  const headers = new Headers(opts.headers);
+  if (!request._codexOwnThreadId && !request._agyAcpThreadId) {
+    request._codexOwnThreadId = crypto.randomUUID();
+    request._admissionPrincipalId = "test-owner";
+    headers.set("x-opencodex-agy-new-session", "true");
+  }
+  request._agyAcpExplicitNew = headers.get("x-opencodex-agy-new-session") === "true";
+  const go = () => adapter.runTurn!(request, {
+    headers,
     agyAcpUnattendedHttpTurn: opts.agyAcpUnattendedHttpTurn,
     translatorBudget: undefined as never,
     ...(opts.comboAttempt ? { comboAttempt: true } : {}),
@@ -154,13 +165,18 @@ async function run(agent: ReturnType<typeof script>, opts: {
 const terminal = (h: Harness) => h.events.filter(e => e.type === "done" || e.type === "incomplete" || e.type === "error");
 const methods = (h: Harness) => h.sent.filter(f => typeof f.method === "string").map(f => f.method as string);
 const errorCode = (h: Harness) => (terminal(h)[0] as { code?: string } | undefined)?.code;
+const newSessionHeaders = () => new Headers({ "x-opencodex-agy-new-session": "true" });
 const adminShape = "ocx_admin_" + "a_".repeat(21) + "A";
 const sessionShape = "ocx_session_" + "b".repeat(43);
 const dataKeyShape = "ocx_data_" + "c".repeat(40);
 const workspaceTokenShape = "ocxrw_" + "w".repeat(43);
 const catalogShape = "ocx_catalog_" + "k".repeat(43);
 
-afterEach(clearAgyVersionCacheForTests);
+afterEach(async () => {
+  clearAgyVersionCacheForTests();
+  if (sessionHome) await removeTreeWithRetry(sessionHome);
+  sessionHome = undefined;
+});
 
 describe("agy acp turn", () => {
   test("aborting an uncached version probe reaps it without caching a verdict or spawning ACP", async () => {
@@ -1204,15 +1220,17 @@ describe("host tools and multimodal replay", () => {
     }
   });
 
-  test("returns a declared call to the host after cleanup and replays its image result alongside the attachment", async () => {
-    const request = withTool();
+  test("resumes the same session for a host tool result and the next user message", async () => {
+    const request = Object.assign(withTool(), { _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const image = (data: string) => ({ type: "image" as const, imageUrl: "data:image/png;base64," + data });
+    request.context.messages = [{ role: "user", content: [image("AQ==")], timestamp: 0 }];
     const first = await run(script((frame, api) => {
       if (frame.method !== "session/prompt") return;
       api.request(101, "session/request_permission", { sessionId: "s1", toolCall: {
         ...call, rawInput: { ...call.rawInput, rows: [{ text: "café", ready: false }, null] },
       } });
       return true;
-    }), { parsed: request, deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
+    }, { image: true }), { parsed: request, headers: newSessionHeaders(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
     expect(existsSync(first.cwd)).toBe(false);
     expect(first.sent.find(frame => frame.id === 101)?.result).toEqual({ outcome: { outcome: "cancelled" } });
     const start = first.events.find(event => event.type === "tool_call_start");
@@ -1222,22 +1240,44 @@ describe("host tools and multimodal replay", () => {
     });
     expect(terminal(first)).toMatchObject([{ type: "done", stopReason: "tool_use" }]);
 
-    const image = (data: string) => ({ type: "image" as const, imageUrl: "data:image/png;base64," + data });
     request.context.messages = [
-      { role: "user", content: [image("AQ==")], timestamp: 0 },
+      ...request.context.messages,
       { role: "assistant", content: [{ type: "toolCall", name: tool.name, id: start!.id, arguments: {} }], timestamp: 0 },
       { role: "toolResult", toolName: tool.name, toolCallId: start!.id, content: [image("Ag==")], timestamp: 0, isError: false },
+      { role: "user", content: "use the new result", timestamp: 1 },
     ];
     request.options.toolChoice = "none";
-    const second = await run(script(frame => {
-      if (frame.method === "session/new") expect(frame.params.mcpServers).toEqual([]);
-    }, { image: true }), { parsed: request });
-    const blocks = second.sent.find(frame => frame.method === "session/prompt")?.params.prompt;
-    expect(blocks.filter((block: Frame) => block.type === "image").map((block: Frame) => block.data)).toEqual(["AQ==", "Ag=="]);
+    const agent = script((frame, api, state) => {
+      if (frame.method === "initialize") api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} }, promptCapabilities: { image: true } } });
+      else if (frame.method === "session/resume") {
+        expect(frame.params.sessionId).toBe("s1");
+        api.reply(frame.id, { configOptions: state.config });
+      } else return;
+      return true;
+    });
+    const tooLarge = {
+      ...request, context: { ...request.context, messages: request.context.messages.map(m =>
+        m.role === "toolResult" ? { ...m, content: "x".repeat(MAX_ACP_PROMPT_BYTES) } : m) },
+    };
+    const rejected = await run(agent, { parsed: tooLarge });
+    expect(errorCode(rejected)).toBe("agy_acp_input_too_large");
+    expect(methods(rejected)).toEqual(["initialize", "session/resume"]);
+    const second = await run(agent, { parsed: request });
+    expect(methods(second)).toContain("session/resume");
+    expect(methods(second)).not.toContain("session/new");
+    const blocks = second.sent.find(frame => frame.method === "session/prompt")!.params.prompt as Frame[];
+    expect(blocks.filter(block => block.type === "image").map(block => block.data)).toEqual(["Ag=="]);
+    expect(blocks.map(block => block.text ?? "").join("")).toMatch(/\[result id=local-1\][\s\S]*\[User\]\nuse the new result/);
     expect(terminal(second)).toMatchObject([{ type: "done" }]);
-    const unsupported = await run(script(), { parsed: request });
-    expect(errorCode(unsupported)).toBe("unsupported_input_modality");
-    expect(methods(unsupported)).not.toContain("session/prompt");
+    request.context.messages.push(
+      { role: "assistant", content: [{ type: "text", text: "hello" }], timestamp: 1 },
+      { role: "user", content: "continue", timestamp: 2 },
+    );
+    const third = await run(agent, { parsed: request });
+    expect(terminal(third)).toMatchObject([{ type: "done" }]);
+    expect(methods(third)).toContain("session/resume");
+    expect(methods(third)).not.toContain("session/new");
+    expect(third.sent.find(frame => frame.method === "session/prompt")!.params.prompt.at(-1).text).toEndWith("[User]\ncontinue");
   });
 
   test("captures a permission request followed by its cancellation in one stdout read", async () => {
@@ -1314,13 +1354,15 @@ describe("host tools and multimodal replay", () => {
       else return;
       return true;
     });
-    expect(terminal(await run(agent, { parsed: Object.assign(parseRequest({ model, input }), owner) }))).toMatchObject([{ type: "done" }]);
+    expect(terminal(await run(agent, { parsed: Object.assign(parseRequest({ model, input }), owner), headers: newSessionHeaders() }))).toMatchObject([{ type: "done" }]);
     const next = Object.assign(parseRequest({ model, input: [...input,
-      { type: "reasoning", summary: [{ type: "summary_text", text: edited ? "edited" : "thinking" }] },
-      { role: "assistant", content: [{ type: "output_text", text: "hello" }] },
+      { type: "reasoning", summary: [{ type: "summary_text", text: "thinking" }] },
+      { role: "assistant", content: [{ type: "output_text", text: edited ? "edited" : "hello" }] },
       { role: "user", content: "limit the scope" }, { role: "user", content: "continue" }] }), owner);
     const result = await run(agent, { parsed: next });
-    expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    if (edited) expect(errorCode(result)).toBe("agy_acp_session_conflict");
+    else expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    expect(methods(result)).not.toContain("session/new");
     expect(methods(result).includes("session/resume")).toBe(!edited);
     if (!edited) expect(result.sent.find(f => f.method === "session/prompt")!.params.prompt).toEqual([
       { type: "text", text: "[User]\nlimit the scope\n\n[User]\ncontinue" },
@@ -1347,12 +1389,8 @@ describe("host tools and multimodal replay", () => {
     expect(result.sent.find(f => f.method === "session/prompt")!.params.prompt.filter((b: Frame) => b.type === "image")).toHaveLength(1);
   });
 
-  test.each(["continue", "fork", "other owner", "no owner", "same socket", "new socket", "expired upstream", "missing config", "config notification", "auth error"])("native resume: %s", async mode => {
+  test.each(["continue", "fork", "other owner", "no owner", "expired upstream", "missing config", "config notification", "auth error"])("native resume: %s", async mode => {
     const opts = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
-    if (mode.endsWith("socket")) {
-      delete opts._admissionPrincipalId;
-      opts._agyAcpSocketScope = mintConnectionReplayScope(opts._codexOwnThreadId);
-    }
     const agent = script((frame, api, state) => {
       if (frame.method === "initialize") {
         api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
@@ -1367,28 +1405,127 @@ describe("host tools and multimodal replay", () => {
       } else return;
       return true;
     });
-    expect(terminal(await run(agent, { parsed: opts }))).toMatchObject([{ type: "done" }]);
+    expect(terminal(await run(agent, { parsed: opts, headers: newSessionHeaders() }))).toMatchObject([{ type: "done" }]);
     opts.context.messages.push({ role: "assistant", content: [{ type: "text", text: mode === "fork" ? "different" : "hello" }], timestamp: 1 },
       { role: "user", content: "next", timestamp: 2 });
     if (mode === "other owner") opts._admissionPrincipalId = "another";
     if (mode === "no owner") delete opts._admissionPrincipalId;
-    if (mode === "new socket") opts._agyAcpSocketScope = mintConnectionReplayScope(opts._codexOwnThreadId);
     const second = await run(agent, { parsed: opts });
     const prompts = second.sent.filter(f => f.method === "session/prompt");
     if (mode === "auth error") {
       expect(errorCode(second)).toBe("agy_login_required"); expect(prompts).toHaveLength(0); return;
     }
-    expect(terminal(second)).toMatchObject([{ type: "done" }]);
-    expect(prompts).toHaveLength(1);
-    expect(methods(second).includes("session/resume")).toBe(!["fork", "other owner", "no owner", "new socket"].includes(mode));
-    if (["continue", "same socket", "config notification"].includes(mode)) {
-      expect(methods(second)).not.toContain("session/new");
-      expect(prompts[0]!.params.prompt).toEqual([{ type: "text", text: "[User]\nnext" }]);
+    expect(methods(second)).not.toContain("session/new");
+    expect(methods(second).includes("session/resume")).toBe(!["fork", "other owner", "no owner"].includes(mode));
+    if (["continue", "config notification"].includes(mode)) {
+      expect(terminal(second)).toMatchObject([{ type: "done" }]);
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]!.params.prompt[0].text).toContain("[User]\nnext");
+      expect(prompts[0]!.params.prompt[0].text).not.toContain("hi there");
       const repeat = await run(agent, { parsed: opts });
-      expect(methods(repeat)).not.toContain("session/resume");
+      expect(methods(repeat)).toEqual([]);
     } else {
-      expect(methods(second)).toContain("session/new"); expect(prompts[0]!.params.prompt[0].text).toContain("hi there");
+      expect(prompts).toHaveLength(0);
+      expect(errorCode(second)).toBe(mode === "no owner" ? "agy_acp_session_identity_required"
+        : ["expired upstream", "missing config"].includes(mode) ? "agy_acp_session_resume_failed"
+          : mode === "other owner" ? "agy_acp_session_unbound" : "agy_acp_session_conflict");
     }
+  });
+
+  test("does not infer creation from a one-message request", async () => {
+    const request = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const result = await run(script(), { parsed: request });
+    expect(errorCode(result)).toBe("agy_acp_session_unbound");
+    expect(methods(result)).toEqual([]);
+  });
+
+  test("recovers a dead preparation lease without discarding the session or recovering a sent prompt", async () => {
+    const child = Bun.spawn([process.execPath, "-e", "process.exit(0)"], { stdout: "ignore", stderr: "ignore" });
+    await child.exited;
+    const abandoned = `${child.pid}:${crypto.randomUUID()}`;
+    const live = newSessionLease();
+    sessionHome ??= mkdtempSync(join(tmpdir(), "ocx-agy-test-sessions-"));
+    const store = openAgySessionStore(sessionHome);
+    try {
+      for (const [key, lease] of [["abandoned", abandoned], ["live", live], ["sent", abandoned]] as const) {
+        expect(store.reserveCreation(key, "scope", lease)).toBe(true);
+        expect(store.bind(key, lease, `${key}-native-id`)).toBe(true);
+      }
+      expect(store.beginPrompt("sent", abandoned)).toBe(true);
+    } finally { store.close(); }
+    const reopened = openAgySessionStore(sessionHome);
+    try {
+      expect(reopened.get("abandoned")).toMatchObject({ id: "abandoned-native-id", phase: "ready" });
+      expect(reopened.get("live")).toMatchObject({ id: "live-native-id", phase: "preparing" });
+      expect(reopened.get("sent")).toMatchObject({ id: "sent-native-id", phase: "sending" });
+    } finally { reopened.close(); }
+  });
+
+  test("an acknowledged refusal permits a different question on the same session", async () => {
+    const request = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const first = await run(script(undefined, { stopReason: "refusal" }), { parsed: request, headers: newSessionHeaders() });
+    expect(terminal(first)).toEqual([expect.objectContaining({ type: "incomplete", reason: "content_filter", retryable: false })]);
+    request.context.messages.push({ role: "user", content: "another question", timestamp: 1 });
+    const next = await run(script((frame, api, state) => {
+      if (frame.method === "initialize") api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+      else if (frame.method === "session/resume") {
+        expect(frame.params.sessionId).toBe("s1");
+        api.reply(frame.id, { configOptions: state.config });
+      } else return;
+      return true;
+    }), { parsed: request });
+    expect(methods(next)).toEqual(["initialize", "session/resume", "session/prompt"]);
+    expect(next.sent.at(-1)!.params.prompt[0].text).toContain("another question");
+    expect(next.sent.at(-1)!.params.prompt[0].text).not.toContain("hi there");
+    expect(terminal(next)).toMatchObject([{ type: "done" }]);
+  });
+
+  test("retains the ID when setup fails before the first prompt", async () => {
+    const parsedRequest = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const broken = await run(script((frame, api) => {
+      if (frame.method !== "session/new") return;
+      api.reply(frame.id, { sessionId: "saved-id" });
+      return true;
+    }), { parsed: parsedRequest, headers: newSessionHeaders() });
+    expect(errorCode(broken)).toBe("agy_acp_unsupported_selection");
+    expect(methods(broken)).not.toContain("session/prompt");
+    const retried = await run(script((frame, api, state) => {
+      if (frame.method === "initialize") api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
+      else if (frame.method === "session/resume") {
+        expect(frame.params.sessionId).toBe("saved-id");
+        api.reply(frame.id, { configOptions: state.config });
+      } else if (frame.method === "session/prompt") {
+        expect(frame.params.sessionId).toBe("saved-id");
+        api.reply(frame.id, { stopReason: "end_turn" });
+      } else return;
+      return true;
+    }), { parsed: parsedRequest });
+    expect(terminal(retried)).toMatchObject([{ type: "done" }]);
+    expect(methods(retried)).toEqual(["initialize", "session/resume", "session/prompt"]);
+  });
+
+  test("does not repeat an unacknowledged creation or reset an interrupted session", async () => {
+    const interrupted = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const unacknowledged = await run(script((frame, api) => {
+      if (frame.method !== "session/new") return;
+      api.exit(1);
+      return true;
+    }), { parsed: interrupted, headers: newSessionHeaders() });
+    expect(methods(unacknowledged)).toContain("session/new");
+    const duplicate = await run(script(), { parsed: interrupted });
+    expect(errorCode(duplicate)).toBe("agy_acp_session_conflict");
+    expect(methods(duplicate)).toEqual([]);
+
+    const next = { ...interrupted, _codexOwnThreadId: crypto.randomUUID() };
+    const abort = new AbortController();
+    await run(script(frame => {
+      if (frame.method !== "session/prompt") return;
+      abort.abort();
+      return true;
+    }), { parsed: next, abort, headers: newSessionHeaders() });
+    const attempt = await run(script(), { parsed: next, headers: new Headers({ "x-opencodex-agy-new-session": "true" }) });
+    expect(errorCode(attempt)).toBe("agy_acp_session_conflict");
+    expect(methods(attempt)).toEqual([]);
   });
 
   test("a session can request only the exact tool names advertised for this turn", async () => {

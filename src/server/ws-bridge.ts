@@ -190,7 +190,7 @@ export function selectForwardHeaders(
   // WS turns rebuild an HTTP request from this snapshot. Keep original client
   // identity available for the same per-provider policy used by HTTP requests.
   // These are not credentials and do not extend the outbound provider allowlist.
-  for (const name of ["user-agent", "x-codex-app-version"]) {
+  for (const name of ["user-agent", "x-codex-app-version", "x-opencodex-agy-new-session"]) {
     const value = headers.get(name);
     if (value !== null) selected.set(name, value);
   }

@@ -1129,15 +1129,16 @@ Ultrafast row.
 
 **Targets:** the official Antigravity CLI (`agy acp`, 1.5.3 or newer) as a local child process over the Agent Client
 Protocol v1 (newline-delimited JSON-RPC on stdio).
-**Auth:** none in OpenCodex; the CLI owns its Google sign-in.
+**Auth:** the CLI owns its Google sign-in. Use an OpenCodex data-plane API key to identify the caller, even over loopback, and send a stable `thread-id` (or `session_id`) header for the conversation. The OpenCodex key is not sent to agy.
 
-The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (including lowercase) from the process that launches it. Set them in the OpenCodex service environment if you run it as a service. `ALL_PROXY` fills in a missing scheme-specific proxy. This applies to model requests, model discovery and `ocx account agy add`.
+The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (including lowercase) from the process that launches it. Set them in the OpenCodex service environment if you run it as a service. `ALL_PROXY` fills in a missing scheme-specific proxy. This applies to model requests and `ocx account agy add`. OpenCodex lists configured models without starting a background ACP session.
 
 - `runTurn` only: each turn starts a private CLI process and opens or resumes an ACP session.
   The model and thinking level are selected through the options the CLI advertises; the selected Gemini model must be
   confirmed before the prompt and stay selected during it, or the turn fails closed.
-- When the CLI advertises `session/resume`, an ordinary user follow-up sends only the newly appended messages if the caller, thread, settings and preceding transcript match a completed turn. OpenCodex keeps these checkpoints in memory for up to 15 minutes. An unidentified loopback caller can continue only on the same scoped WebSocket. Tool results and requests without a matching checkpoint use history replay.
-- A fresh session sends system instructions separately when supported. Replayed prompt text has a local budget of 180,000 UTF-8 bytes to leave room for text the CLI adds before generation. The latest user message stays intact; a note in the replay gives the number of omitted message blocks. If the required instructions alone do not fit, the request fails with `agy_acp_input_too_large`. The CLI may impose a separate limit of its own.
+- To start a new conversation, send `x-opencodex-agy-new-session: true` on the first request with a fresh thread ID (for WebSocket, on the upgrade for the first inference frame). This applies with or without imported history. A request without consent cannot create a session, even if it contains just one user message. The flag cannot replace an existing binding.
+- OpenCodex saves the returned ID before sending any prompt, in a private SQLite database under `OPENCODEX_HOME`. The binding has no expiry. Subsequent messages and matching tool results only send new content, via `session/resume`. An incompatible history, uncertain send, or failed resume returns an error without creating a replacement. Older OpenCodex versions did not persist ACP IDs, so legacy chats cannot be attached automatically.
+- ACP prompt text has a local budget of 180,000 UTF-8 bytes. An explicitly imported history may omit whole blocks within that budget; normal continuation does not replay old history. The CLI also applies its own limits. Manual compaction must use another provider rather than summarize in the live ACP chat or silently open a second session.
 - Permission requests are answered `cancelled`, file system and terminal requests from the CLI are not executed, and
   errors carry fixed text: the CLI's stderr and its error messages are never returned.
 - OpenCodex scans answer and reasoning text for supported credential patterns, including values split across ACP frames.

@@ -308,7 +308,7 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
     try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     const provider = typeof body?.provider === "string" ? body.provider.trim() : "";
     if (!provider || !hasOwnProvider(config.providers, provider)) return jsonResponse({ error: "unknown provider" }, 404);
-    if (config.providers[provider]!.liveModels === false) {
+    if (config.providers[provider]!.liveModels === false || config.providers[provider]!.adapter === "agy-acp") {
       return jsonResponse({ ok: false, provider, applicable: false, reason: "static_catalog" });
     }
     const arrivalKey = (row: { id: string; at: string }) => `${row.id}\0${row.at}`;
@@ -328,9 +328,7 @@ export async function handleModelRoutes(ctx: ManagementContext): Promise<Respons
       liveModelCount: getProviderLiveModelCount(provider) ?? null,
       newArrivals: recentArrivals.filter(row => !before.has(arrivalKey(row))),
       recentArrivals,
-      catalogRefresh: config.providers[provider]?.adapter === "agy-acp" && discovery.status === "ok"
-        ? await convergeCodexCatalog()
-        : { status: "skipped", reason: "not-requested", retryable: false },
+      catalogRefresh: { status: "skipped", reason: "not-requested", retryable: false },
     });
   }
 

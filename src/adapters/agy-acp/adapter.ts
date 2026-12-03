@@ -32,7 +32,7 @@ import {
 import { AGY_ACP_MIN_VERSION, AGY_INSTALL_HINT, MAX_AGY_VERSION_OUTPUT_LENGTH, probeAgyVersion, readAgyExecutable, resolveAgyBinary, type AgyVersionProbe } from "./binary";
 import { AgyAcpCleanupError, AgyAcpTreeCleanupError, agySpawnCreatedNoProcess, createTurnWorkspace, defaultAgyAcpSpawn, reapProcessTree, type AgyAcpChild, type AgyAcpSpawn, type TurnWorkspace } from "./process";
 import { agyCatalogSelection, launchForProfile } from "./profiles";
-import { nativeContinuation } from "./continuation";
+import { continuationInput, newSessionLease, openAgySessionStore, sessionCursor, sessionKey, sessionScope } from "./continuation";
 import { AcpTurnOutput } from "./output-redaction";
 import { stageClientTools } from "./client-tools";
 import { agyAcpPolicyRefusal } from "./policy";
@@ -76,6 +76,10 @@ function invalidRequest(code: string, message: string): ErrorEvent {
   return { type: "error", status: 400, errorType: "invalid_request_error", code, message };
 }
 
+function sessionFailure(code: string, message: string): ErrorEvent {
+  return { type: "error", status: 409, errorType: "invalid_request_error", code, message };
+}
+
 export interface AgyAcpDeps {
   spawn?: AgyAcpSpawn;
   resolveBinary?: () => string | undefined;
@@ -84,6 +88,7 @@ export interface AgyAcpDeps {
   clientVersion?: string;
   turnTimeoutMs?: number;
   reap?: (child: AgyAcpChild) => Promise<void>;
+  openSessionStore?: typeof openAgySessionStore;
 }
 
 /** Run `agy --version` with no shell, a scoped env, a private cwd, bounded output and a timeout. */
@@ -201,6 +206,16 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         return;
       }
 
+      if (parsed._compactionRequest) {
+        emit(invalidRequest("agy_acp_compaction_unsupported", "Use another provider for manual compaction. Antigravity ACP does not open a separate background session or compact the live chat in place."));
+        return;
+      }
+      const key = sessionKey(parsed);
+      if (!key) {
+        emit(invalidRequest("agy_acp_session_identity_required", "Set an OpenCodex API key and a stable thread-id or session_id header to use Antigravity ACP."));
+        return;
+      }
+
       const binary = resolveBinary();
       if (!binary) { emit(failure("agy_acp_unavailable", AGY_INSTALL_HINT)); return; }
       const initial = readAgyExecutable(binary);
@@ -241,7 +256,18 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           }
           version = refreshed;
         }
-        await driveTurn({ version: version.version, binary: executable.path, executableIdentity: executable.identity, tools, workspace, parsed, incoming, emit, requested, thoughtWanted });
+        let store: ReturnType<typeof openAgySessionStore>;
+        try { store = (deps.openSessionStore ?? openAgySessionStore)(getConfigDir()); } catch {
+          await cleanup(workspace);
+          emit(sessionFailure("agy_acp_session_store", "The ACP session store is unavailable."));
+          return;
+        }
+        const lease = newSessionLease();
+        try {
+          await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease });
+        } finally {
+          try { store.releasePreparation(key, lease); } finally { store.close(); }
+        }
       } catch (error) {
         if (!(error instanceof AgyAcpCleanupError)) throw error;
         emit({ type: "error", status: 502, errorType: "upstream_error", code: "agy_acp_protocol", message: error.message });
@@ -250,10 +276,11 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
   };
 
   async function driveTurn(turn: {
-    version: string; executableIdentity: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
+    version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
     emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
+    store: ReturnType<typeof openAgySessionStore>; key: string; lease: string;
   }): Promise<void> {
-    const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted } = turn;
+    const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease } = turn;
     let profile: ReturnType<typeof launchForProfile>;
     let profileScope: string;
     try {
@@ -265,6 +292,42 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       await cleanup(workspace);
       emit(failure("agy_acp_unavailable", "Check the selected account with ocx account agy list and use agy 1.5.18+ for named accounts."));
       return;
+    }
+    const scope = sessionScope([incoming.providerName, provider.baseUrl, profileScope]);
+    const explicitNew = parsed._agyAcpExplicitNew === true;
+    let binding: ReturnType<typeof store.get>;
+    let input: OcxParsedRequest | undefined;
+    try {
+      binding = store.get(key);
+      input = binding ? continuationInput(parsed, binding.cursor ? JSON.parse(binding.cursor) : null) : parsed;
+    } catch {
+      await cleanup(workspace);
+      emit(sessionFailure("agy_acp_session_store", "The stored ACP session could not be read."));
+      return;
+    }
+    if (!binding && !explicitNew) {
+      await cleanup(workspace);
+      emit(sessionFailure("agy_acp_session_unbound", "No saved ACP session exists for this thread. Explicitly start a new conversation to create one."));
+      return;
+    }
+    if (!input || (binding && (explicitNew || binding.scope !== scope || binding.phase !== "ready" || !binding.id))) {
+      await cleanup(workspace);
+      emit(sessionFailure("agy_acp_session_conflict", "Cannot continue this ACP session with the current history, account, or pending turn. To start over, explicitly open a new conversation with a new thread ID."));
+      return;
+    }
+    const promptInput = input;
+    if (binding?.id) {
+      let acquired: boolean;
+      try { acquired = store.prepare(key, binding.id, binding.cursor, lease); } catch {
+        await cleanup(workspace);
+        emit(sessionFailure("agy_acp_session_store", "The stored ACP session could not be reserved for resume."));
+        return;
+      }
+      if (!acquired) {
+        await cleanup(workspace);
+        emit(sessionFailure("agy_acp_session_conflict", "Another request already changed this ACP session."));
+        return;
+      }
     }
     let child: AgyAcpChild;
     try {
@@ -281,9 +344,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let settled = false;
     let spawnFailed = false;
     let sessionId: string | undefined;
-    let continuation: ReturnType<typeof nativeContinuation>;
-    let resumeId: string | undefined;
-    let resumed = false;
+    const resumeId = binding?.id ?? undefined;
+    let answer = "";
     let resumeConfig: unknown;
     let systemOnSession = false;
     let allowsImage = false;
@@ -325,7 +387,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     };
 
     /** Settle once: reap the child before publishing the terminal event. */
-    function finish(terminal: AdapterEvent | undefined, aborted = false, refusal?: { error: unknown }): void {
+    function finish(terminal: AdapterEvent | undefined, aborted = false, refusal?: { error: unknown }, acknowledgedFailure = false): void {
       if (settled) return;
       settled = true;
       clearTimeout(turnTimer);
@@ -341,11 +403,20 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         }
       }).then(() => {
         if (!aborted && !incoming.abortSignal?.aborted && terminal) {
-          if (terminal.type === "done" && terminal.stopReason === "tool_use") {
-            for (const event of pendingTool?.events ?? []) emit(event);
+          let result = terminal;
+          if ((terminal.type === "done" || acknowledgedFailure) && sessionId) {
+            const tool = terminal.type === "done" && terminal.stopReason === "tool_use" ? pendingTool : undefined;
+            const call = tool?.events.find(event => event.type === "tool_call_start");
+            try {
+              const cursor = sessionCursor(parsed.context.messages, answer,
+                tool && call ? { host: call.id, native: tool.id } : undefined, acknowledgedFailure);
+              if (!store.settlePrompt(key, lease, cursor)) throw new Error("session changed");
+              for (const event of tool?.events ?? []) emit(event);
+            } catch {
+              result = sessionFailure("agy_acp_session_store", "The ACP session ID was retained, but turn state could not be saved.");
+            }
           }
-          if (terminal.type === "done" && !terminal.stopReason && sessionId) continuation?.commit(sessionId);
-          emit(terminal);
+          emit(result);
         }
         if (refusal) rejectTurn(refusal.error);
         else resolveTurn();
@@ -355,6 +426,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
     function emitOutput(type: "text_delta" | "thinking_delta", text: string): void {
       if (!text) return;
+      if (type === "text_delta") answer += text;
       emit(type === "text_delta" ? { type, text } : { type, thinking: text });
     }
 
@@ -424,8 +496,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       if (!checkSelectedModel() || !checkSelectedThinking()) return;
       const refuse = (error: unknown): void => finish(undefined, false, { error });
       try {
-        const input = resumed ? { ...parsed, context: { ...parsed.context, messages: parsed.context.messages.slice(continuation!.start) } } : parsed;
-        const prompt = acpPromptBlocks(input, !resumed && !systemOnSession, resumed || systemOnSession ? undefined : tools.instruction);
+        const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemOnSession,
+          resumeId || !systemOnSession ? tools.instruction : undefined, !!resumeId);
         if (!allowsImage && prompt.some(block => block.type === "image")) {
           return finish(invalidRequest("unsupported_input_modality", "This ACP session did not advertise image input."));
         }
@@ -447,6 +519,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             if (!stdin || stdin.destroyed || stdin.writableEnded) return fail("agy_acp_protocol", "prompt pipe closed");
             incoming.beforePhysicalSend?.();
             if (permit && !permit.use()) return refuse(new SendBudgetExhaustedError());
+            try {
+              if (!store.beginPrompt(key, lease)) {
+                return finish(sessionFailure("agy_acp_session_conflict", "Another request changed the ACP session before this turn was sent."));
+              }
+            } catch {
+              return finish(sessionFailure("agy_acp_session_store", "The ACP session could not be marked active. No prompt was sent."));
+            }
             prompting = true;
             incoming.onPhysicalSend?.({ ordinal: 1 });
             outstanding.set(promptId, "prompt");
@@ -465,7 +544,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     }
 
     function newSession(): void {
-      resumeId = undefined;
+      try {
+        if (!store.reserveCreation(key, scope, lease)) {
+          return finish(sessionFailure("agy_acp_session_conflict", "This conversation already has an ACP session or a pending creation."));
+        }
+      } catch {
+        return finish(sessionFailure("agy_acp_session_store", "The ACP session could not be reserved. No session was created."));
+      }
       const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
       request("session/new", id => sessionNewFrame(id, workspace.dir, systemOnSession ? system : undefined, tools.servers));
     }
@@ -473,8 +558,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     function onReply(kind: Pending, result: unknown, error: { code?: unknown } | undefined): void {
       if (error) {
         if (error.code === ACP_AUTH_REQUIRED) return fail("agy_login_required");
-        // No prompt has been sent yet. Only setup may fall back to replay.
-        if (kind === "session/resume") return newSession();
+        if (kind === "session/resume") return finish(sessionFailure("agy_acp_session_resume_failed", "Antigravity declined to resume the stored session. No replacement session was created."));
         const code = typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : undefined;
         return fail("agy_acp_protocol", `${kind} failed${code !== undefined ? `, code ${code}` : ""}`);
       }
@@ -486,12 +570,10 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
         systemOnSession = !!system && !!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object";
         const resume = caps?.sessionCapabilities?.resume;
-        if (resume && typeof resume === "object" && !Array.isArray(resume)) {
-          continuation = nativeContinuation(parsed, [incoming.providerName, provider.baseUrl, profileScope,
-            turn.executableIdentity, systemOnSession, tools.instruction, tools.required]);
-          resumeId = continuation?.take();
-        }
         if (!resumeId) return newSession();
+        if (!resume || typeof resume !== "object" || Array.isArray(resume)) {
+          return finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming the stored session."));
+        }
         request("session/resume", id => ({ jsonrpc: "2.0", id, method: "session/resume",
           params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
         return;
@@ -499,12 +581,18 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       if (kind === "session/new" || kind === "session/resume") {
         const initialState = parseConfigOptions(r.configOptions ?? (kind === "session/resume" ? resumeConfig : undefined));
         if (kind === "session/resume") {
-          if (!resumeId || (r.sessionId !== undefined && r.sessionId !== resumeId) || !initialState) return newSession();
-          resumed = true;
+          if (!resumeId || (r.sessionId !== undefined && r.sessionId !== resumeId) || !initialState) {
+            return finish(sessionFailure("agy_acp_session_resume_failed", "Antigravity did not confirm the stored session and its configuration."));
+          }
           sessionId = resumeId;
         } else {
           if (typeof r.sessionId !== "string" || !r.sessionId) return fail("agy_acp_protocol", "session/new: no session");
           sessionId = r.sessionId;
+          try {
+            if (!store.bind(key, lease, sessionId)) throw new Error("session changed");
+          } catch {
+            return finish(sessionFailure("agy_acp_session_store", "The new ACP session could not be saved. No prompt was sent and creation will not be retried automatically."));
+          }
         }
         if (!initialState) return fail("agy_acp_unsupported_selection");
         state = initialState;
@@ -543,14 +631,15 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           deferredPromptOutcome = { kind: "cancelled" };
           return;
         }
-        return fail(terminal.code);
+        return finish(failure(terminal.code), false, undefined,
+          terminal.code === "agy_acp_turn_limit" || terminal.code === "agy_acp_cancelled");
       }
-      if (terminal.kind === "refusal") return finish({ type: "incomplete", reason: "content_filter", retryable: false, usage });
+      if (terminal.kind === "refusal") return finish({ type: "incomplete", reason: "content_filter", retryable: false, usage }, false, undefined, true);
       if (pendingTool) {
         deferredPromptOutcome = { kind: "done", stopReason: terminal.stopReason, usage };
         return; // The captured call settles after this batch of frames.
       }
-      if (tools.required) return fail("agy_acp_protocol", "required client tool was not called");
+      if (tools.required) return finish(failure("agy_acp_protocol", "required client tool was not called"), false, undefined, true);
       finish({ type: "done", ...(usage ? { usage } : {}), ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}) });
     }
 
@@ -568,8 +657,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         const deferred = deferredPromptOutcome;
         deferredPromptOutcome = undefined;
         if (!deferred) return;
-        if (deferred.kind === "cancelled") return fail("agy_acp_cancelled");
-        if (tools.required) return fail("agy_acp_protocol", "required client tool was not called");
+        if (deferred.kind === "cancelled") return finish(failure("agy_acp_cancelled"), false, undefined, true);
+        if (tools.required) return finish(failure("agy_acp_protocol", "required client tool was not called"), false, undefined, true);
         finish({ type: "done", ...(deferred.usage ? { usage: deferred.usage } : {}), ...(deferred.stopReason ? { stopReason: deferred.stopReason } : {}) });
       });
     }
@@ -641,8 +730,6 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           emit(event);
           continue;
         }
-        if (event.type === "text_delta") continuation?.text(event.text);
-        else continuation?.thought(event.thinking);
         if (!output.push(event.type, event.type === "text_delta" ? event.text : event.thinking)) emit({ type: "heartbeat" });
       }
     }

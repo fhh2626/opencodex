@@ -180,6 +180,8 @@ interface ChatCompletionsRequestOptions {
   suppressProtocolTrace?: boolean;
   /** Turn classification from the original native HTTP request before Chat translation. */
   agyAcpUnattendedHttpTurn?: boolean;
+  agyAcpExplicitNew?: boolean;
+  replayPrincipal?: { clientPrincipalId: string | undefined };
 }
 
 export async function handleChatCompletions(
@@ -561,6 +563,9 @@ async function handleChatCompletionsWithBudget(
   const agyAcpUnattendedHttpTurn = logIds?.agyAcpUnattendedHttpTurn === true
     || isUnattendedAgyAcpHttpTurn(req.headers, chatBody);
   const headers = new Headers({ "content-type": "application/json" });
+  if (logIds?.agyAcpExplicitNew || req.headers.get("x-opencodex-agy-new-session") === "true") {
+    headers.set("x-opencodex-agy-new-session", "true");
+  }
   // Internal bridge metadata; the Go resolver scopes and hashes it before upstream use.
   const openCodeSession = req.headers.get("x-opencode-session");
   if (openCodeSession) headers.set("x-opencode-session", openCodeSession);
@@ -641,7 +646,7 @@ async function handleChatCompletionsWithBudget(
     ...(admission ? { admission } : {}),
     advisorAdmissionPolicy,
     // The bridge request carries no caller credential, so resolve the replay principal here.
-    replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
+    replayPrincipal: logIds?.replayPrincipal ?? { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
     abortSignal: req.signal,
     // Body is Responses-shaped by now, but the client spoke Chat Completions.
     inboundWire: "chat",

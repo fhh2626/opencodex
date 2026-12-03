@@ -139,7 +139,9 @@ export interface OcxParsedRequest {
    */
   _codexOwnThreadId?: string;
   /** Server-issued loopback socket authority for native ACP continuations without a named principal. */
-  _agyAcpSocketScope?: import("../responses/state/connection-scope").ConnectionReplayScope;
+  _agyAcpThreadId?: string;
+  /** Explicit creation consent from trusted ingress, never forwarded upstream. */
+  _agyAcpExplicitNew?: boolean;
   /** True when promptCacheKey identifies a shared cache cohort rather than one conversation. */
   _promptCacheKeyIsSharedCohort?: boolean;
   /** Cursor-only thread owner; may be an opaque process-local Desktop session/thread identity. */

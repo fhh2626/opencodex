@@ -21,6 +21,19 @@ let previousBin: string | undefined;
 let previousArgsFile: string | undefined;
 let isolatedCodexHome: IsolatedCodexHome | null = null;
 let argsFile = "";
+let methodsFile = "";
+
+const callerKey = "agy-fixture-caller-key";
+function agyHeaders(headers?: HeadersInit): Headers {
+  const result = new Headers(headers);
+  result.set("authorization", `Bearer ${callerKey}`);
+  if (!result.has("session_id") && !result.has("thread-id")) {
+    result.set("session_id", crypto.randomUUID());
+    result.set("x-opencodex-agy-new-session", "true");
+  }
+  return result;
+}
+const fetch = (input: URL, init: RequestInit) => globalThis.fetch(input, { ...init, headers: agyHeaders(init.headers) });
 
 const shellLiteral = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
@@ -32,12 +45,13 @@ beforeEach(() => {
   testDir = mkdtempSync(join(tmpdir(), "ocx-agy-acp-server-$fixture' space-"));
   process.env.OPENCODEX_HOME = join(testDir, "home");
   argsFile = join(testDir, "args.jsonl");
+  methodsFile = join(testDir, "methods.txt");
   // The child gets a scoped environment, so the launch log path is baked into the wrapper; a variable
   // set on this process would (correctly) never reach it.
   process.env.AGY_FAKE_ARGS_FILE = "must-not-reach-the-child";
   const wrapper = join(testDir, "agy");
   writeFileSync(wrapper, `#!/bin/sh
-AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
+AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
 `);
   chmodSync(wrapper, 0o755);
   process.env.OPENCODEX_AGY_BIN = wrapper;
@@ -57,6 +71,7 @@ function config(): OcxConfig {
     port: 0,
     hostname: "127.0.0.1",
     defaultProvider: "antigravity-acp",
+    apiKeys: [{ id: "agy-fixture", name: "AGY fixture", key: callerKey, createdAt: "2026-01-01T00:00:00.000Z" }],
     providers: {
       "antigravity-acp": { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp", models: ["gemini-3.8-flash", "gemini-4-argon"], liveModels: false },
     },
@@ -81,8 +96,8 @@ const WEBSOCKET_FRAME_TIMEOUT_MS = 15_000;
 const WEBSOCKET_TEST_TIMEOUT_MS = 20_000;
 const terminalFrameTypes = ["response.completed", "response.failed", "error"];
 
-async function responsesWebSocketTurn(base: string | URL, payload: unknown, headers: Record<string, string> = {}) {
-  const socket = new WebSocket(new URL("/v1/responses", base).href.replace(/^http/, "ws"), { headers } as unknown as string[]);
+async function responsesWebSocketTurn(base: string | URL, payload: unknown, headers: Record<string, string> = {}, followUps: unknown[] = []) {
+  const socket = new WebSocket(new URL("/v1/responses", base).href.replace(/^http/, "ws"), { headers: Object.fromEntries(agyHeaders(headers)) } as unknown as string[]);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let text = "";
   try {
@@ -98,7 +113,9 @@ async function responsesWebSocketTurn(base: string | URL, payload: unknown, head
           const raw = String(event.data);
           text += raw;
           const terminal = JSON.parse(raw) as { type: string };
-          if (terminalFrameTypes.includes(terminal.type)) resolve({ text, terminal });
+          if (terminal.type === "response.completed" && followUps.length) {
+            socket.send(JSON.stringify(followUps.shift()));
+          } else if (terminalFrameTypes.includes(terminal.type)) resolve({ text, terminal });
         } catch (error) { reject(error); }
       };
     });
@@ -109,35 +126,31 @@ async function responsesWebSocketTurn(base: string | URL, payload: unknown, head
 }
 
 describe.skipIf(process.platform === "win32")("antigravity-acp through the server", () => {
-  test("discovery replaces the static seed, scopes the cache, and renews it on manual refresh", async () => {
-    const { fetchProviderModels } = await import("../../src/codex/catalog/provider-models");
-    const { clearModelCache, expireModelCache } = await import("../../src/codex/model-cache");
-    const name = "antigravity-acp";
-    const prov = { ...config().providers[name]!, liveModels: true, models: ["gemini-stale"], reasoningEfforts: ["medium", "max"] };
-    saveConfig(config());
-    clearModelCache(name);
+  test("WebSocket creation consent is used only for the first inference frame", async () => {
+    saveConfig({ ...config(), websockets: true } as OcxConfig);
+    const server = startServer(0);
     try {
-      const list = async () => (await fetchProviderModels(name, prov, 60_000)).map(row => row.id);
-      expect(await list()).toEqual(["gemini-3.8-flash", "gemini-4-argon"]);
-      const { deriveEntry } = await import("../../src/codex/catalog/derive-entry");
-      const rows = await fetchProviderModels(name, prov, 60_000);
-      const picker = rows.map(row => deriveEntry(null, name + "/" + row.id, "", 1, row));
-      expect(picker.map(row => row.supported_reasoning_levels.map((level: { effort: string }) => level.effort)))
-        .toEqual([["low", "xhigh"], []]);
-      expect(picker.map(row => row.default_reasoning_level)).toEqual(["xhigh", undefined]);
-      const initial = recordedLaunches().length;
-      expect(await list()).toEqual(["gemini-3.8-flash", "gemini-4-argon"]);
-      expect(recordedLaunches()).toHaveLength(initial);
-      expect(expireModelCache(name)).toBe(true);
-      expect(await list()).toEqual(["gemini-3.8-flash", "gemini-4-argon"]);
-      expect(recordedLaunches()).toHaveLength(initial + 1);
-      // Fail closed on a missing named login, even with a fresh default-login roster.
-      writeFileSync(join(process.env.OPENCODEX_HOME!, "agy-acp-selected-account"), "missing-fixture-account");
-      expect(await list()).toEqual(["gemini-stale"]);
-      expect(recordedLaunches()).toHaveLength(initial + 1);
-    } finally {
-      clearModelCache(name);
-    }
+      const first = { ...responsesBody, type: "response.create" };
+      const second = { ...first, input: [...first.input,
+        { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] },
+        { role: "user", content: [{ type: "input_text", text: "continue" }] },
+      ] };
+      const result = await responsesWebSocketTurn(server.url, first, {
+        "thread-id": crypto.randomUUID(), "x-opencodex-agy-new-session": "true",
+      }, [second]);
+      expect(result.terminal.type).toBe("response.completed");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => method === "session/new" || method === "session/resume")).toEqual(["session/new", "session/resume"]);
+    } finally { await server.stop(true); }
+  }, WEBSOCKET_TEST_TIMEOUT_MS);
+
+  test("catalog refresh does not launch agy or create a background ACP session", async () => {
+    const { fetchProviderModels } = await import("../../src/codex/catalog/provider-models");
+    const name = "antigravity-acp";
+    const prov = { ...config().providers[name]!, liveModels: true, models: ["gemini-configured"] };
+    saveConfig(config());
+    expect((await fetchProviderModels(name, prov, 0)).map(row => row.id)).toEqual(["gemini-configured"]);
+    expect(recordedLaunches()).toEqual([]);
   });
 
   test.each([
@@ -471,18 +484,26 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
     }
   });
 
-  test("routed manual compaction runs and returns the ACP summary", async () => {
+  test("manual compaction does not open another ACP session or alter the existing chat", async () => {
     saveConfig(config());
     const server = startServer(0);
     try {
+      const headers = { "content-type": "application/json", "session_id": crypto.randomUUID() };
+      const first = await fetch(new URL("/v1/responses", server.url), { method: "POST", headers: { ...headers, "x-opencodex-agy-new-session": "true" }, body });
+      expect(await first.text()).toContain("response.completed");
       const response = await fetch(new URL("/v1/responses/compact", server.url), {
         method: "POST",
-        headers: { "content-type": "application/json", [turnMetadata]: compactionMetadata("manual") },
+        headers: { ...headers, [turnMetadata]: compactionMetadata("manual") },
         body,
       });
-      expect(response.status).toBe(200);
-      expect(await response.text()).toContain("fake acp answer for gemini-4-argon");
+      expect(response.ok).toBe(false);
+      expect(await response.text()).toContain("agy_acp_compaction_unsupported");
       expect(recordedLaunches()).toEqual([["--version"], ["acp", "--sandbox"]]);
+      const next = await fetch(new URL("/v1/responses", server.url), { method: "POST", headers, body: JSON.stringify({
+        ...responsesBody,
+        input: [...responsesBody.input, { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] }, { role: "user", content: "continue" }],
+      }) });
+      expect(await next.text()).toContain("response.completed");
     } finally {
       await server.stop(true);
     }
