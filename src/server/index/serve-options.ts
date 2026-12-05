@@ -116,6 +116,8 @@ import {
   withManagementCors,
 } from "../auth-cors";
 import { managementSessionIssuance } from "../management-auth";
+import { resolveAgyAcpPrincipalSeed } from "../agy-acp-principal";
+import { isAgyOrdinaryWireHeaders } from "../../adapters/agy-acp/first-turn";
 import { resolveAdmissionModelScope, routeAllowedByScope } from "../admission-model-scope";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import {
@@ -590,6 +592,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const replayScope = admission.kind === "loopback" && resolveContextPrincipal(req, config, admission) === undefined
           ? mintConnectionReplayScope(req.headers.get("thread-id") ?? undefined)
           : undefined;
+        const agyAcpPrincipalSeed = resolveAgyAcpPrincipalSeed(req, config, admission);
         // Upgrade on the server that RECEIVED this request, not the captured `server`
         // binding. They are the same object for the public listener, but the
         // unauthenticated loopback listener (#1102) is a second Bun.serve, and handing its
@@ -600,8 +603,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             admission,
             websocketLease,
             sessionLaneIdFromRequest(req.headers),
-            classifyUsageClient(req.headers), replayPrincipal, replayScope,
-          ), peerLocal: classifyRequestPeer(ingress, requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local },
+            classifyUsageClient(req.headers), replayPrincipal, replayScope, agyAcpPrincipalSeed,
+          ), agyAcpDisallowFirstTurn: !isAgyOrdinaryWireHeaders(req.headers),
+          peerLocal: classifyRequestPeer(ingress, requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local },
         })) return undefined as unknown as Response;
         releaseConnectionReplayScope(replayScope);
         websocketLease.release();

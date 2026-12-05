@@ -3,7 +3,12 @@
  * with a structured HTTP 403 before sidecars run or a streaming response is committed. The adapter
  * repeats the same check before it starts the CLI, so internal and direct callers cannot bypass it.
  */
+import { admitAgyFirstTurn, isAgyFirstTurnBody, isAgyOrdinaryProvenance, isAgyOrdinaryWireTurn } from "../../adapters/agy-acp/first-turn";
 import { agyAcpPolicyRefusal } from "../../adapters/agy-acp/policy";
+import type { RouteResult } from "../../router";
+import type { OcxConfig, OcxParsedRequest } from "../../types";
+import { resolveAgyAcpPrincipalSeed } from "../agy-acp-principal";
+import type { HandleResponsesOptions } from "./core-options";
 import { markProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { markPolicyCandidateRefusal } from "./policy-request-scope";
 import type { RequestLogContext } from "../request-log";
@@ -38,4 +43,50 @@ export function agyAcpPreflightResponse(input: {
   markProxyError(response);
   if (input.comboAttempt) markPolicyCandidateRefusal(response);
   return response;
+}
+
+export function directAgyAcpCompactRefusal(route: Pick<RouteResult, "combo" | "routeKind" | "provider">,
+  headers: Headers, body: unknown, unattendedHttpTurn: boolean, logCtx: RequestLogContext): Response | undefined {
+  // ACP cannot compact the live chat or silently allocate a separate session here.
+  // Refuse direct routes before the routed summarizer or its reasoning archive.
+  if (route.combo || route.routeKind === "policy" || route.provider.adapter !== "agy-acp") return;
+  return agyAcpPreflightResponse({
+    adapterName: route.provider.adapter, requestHeaders: headers, forwardHeaders: headers,
+    body, unattendedHttpTurn, comboAttempt: false, internalDecisionCall: false, subagentFallback: false, logCtx,
+  }) ?? Response.json({ error: {
+    type: "invalid_request_error", code: "agy_acp_compaction_unsupported",
+    message: "Use another provider for manual compaction. Antigravity ACP does not open a separate background session or compact the live chat in place.",
+  } }, { status: 400 });
+}
+
+export const AGY_ACP_REPARSE_FIELDS = [
+  "_agyAcpThreadId", "_agyAcpPrincipalSeed", "_agyAcpCompactedTurn", "_agyAcpSummaryTurn",
+] as const satisfies readonly (keyof OcxParsedRequest)[];
+
+/** Inspect the original wire request before cache-key promotion or route rewrites. */
+export function captureAgyAcpIngress(options: HandleResponsesOptions, req: Request, config: OcxConfig, body: unknown) {
+  // Chat and Anthropic bridge bodies look like Responses; only an omitted wire takes the default.
+  const inboundWire = options.inboundWire ?? "responses";
+  const ordinaryIngress = !!options.admission && !options.agyAcpDisallowFirstTurn
+    && !options.comboAttempt && options.policyFallbackCandidate === undefined && !options.directRequest
+    && !options.internalDecisionCall && !options.internalSidecarCall && !options.advisorInternal;
+  const freshInput = ordinaryIngress && isAgyFirstTurnBody(body, req.headers);
+  const responsesIngress = ordinaryIngress && inboundWire === "responses" && !options.inboundTransport && !options.compactionRecoveryKind;
+  const compactedTurn = responsesIngress && !freshInput && isAgyOrdinaryWireTurn(body, req.headers);
+  const summaryTurn = responsesIngress && isAgyOrdinaryProvenance(body, req.headers);
+  return {
+    inboundWire,
+    stamp(parsed: OcxParsedRequest, inboundOwnThreadId: string | undefined): void {
+      parsed._agyAcpPrincipalSeed = options.agyAcpPrincipalSeed === null ? undefined
+        : options.agyAcpPrincipalSeed ?? resolveAgyAcpPrincipalSeed(req, config, options.admission);
+      parsed._agyAcpThreadId = inboundOwnThreadId ?? (req.headers.get("session_id")?.trim() || req.headers.get("session-id")?.trim() || undefined);
+      if (compactedTurn) parsed._agyAcpCompactedTurn = true;
+      if (summaryTurn) parsed._agyAcpSummaryTurn = true;
+    },
+    admit(parsed: OcxParsedRequest, route: Pick<RouteResult, "combo" | "provider">, subagentFallback: boolean, memoryModel: boolean): void {
+      if (freshInput && !route.combo && !subagentFallback && !memoryModel
+        && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride && !options.shadowCallIntercepted
+        && route.provider.adapter === "agy-acp") admitAgyFirstTurn(parsed);
+    },
+  };
 }

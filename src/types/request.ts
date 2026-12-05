@@ -138,10 +138,14 @@ export interface OcxParsedRequest {
    * parent. Only a surface that must distinguish siblings should read it.
    */
   _codexOwnThreadId?: string;
-  /** Server-issued loopback socket authority for native ACP continuations without a named principal. */
+  /** Verified caller-safe conversation identity for native ACP continuations. */
   _agyAcpThreadId?: string;
-  /** Explicit creation consent from trusted ingress, never forwarded upstream. */
-  _agyAcpExplicitNew?: boolean;
+  /** Memory-only trusted credential or verified-loopback ownership seed for native ACP continuations. */
+  _agyAcpPrincipalSeed?: string;
+  /** Ingress saw an ordinary thread-bound Responses turn, not a retry or a background operation. */
+  _agyAcpCompactedTurn?: true;
+  /** Original Responses HTTP ingress did not label this as a retry or a background operation. */
+  _agyAcpSummaryTurn?: true;
   /** True when promptCacheKey identifies a shared cache cohort rather than one conversation. */
   _promptCacheKeyIsSharedCohort?: boolean;
   /** Cursor-only thread owner; may be an opaque process-local Desktop session/thread identity. */

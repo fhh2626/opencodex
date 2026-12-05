@@ -81,6 +81,7 @@ import {
   withManagementCors,
 } from "../auth-cors";
 import { connectionReplayScopeLive, releaseConnectionReplayScope } from "../../responses/state/connection-scope";
+import { isAgyAcpPrincipalSeedCurrent } from "../agy-acp-principal";
 import {
   disableResponsesRequestTimeout,
   handleResponses,
@@ -350,8 +351,6 @@ export function createWebsocketHandler(
           const baseHeaders = ws.data.headers ?? new Headers();
           const fwd = new Headers({ "content-type": "application/json" });
           baseHeaders.forEach((value, key) => fwd.set(key, value));
-          // Consent at upgrade applies to the first inference frame only.
-          baseHeaders.delete("x-opencodex-agy-new-session");
           // A Remote Link socket hands the pipeline the create it parsed (#8600): serializing it into the request and
           // parsing it back would hold two more request-sized copies for the turn. Local sockets keep the request body.
           // turnBody is a shallow copy: preparation's in-place edits to nested input reach frame.input too, which the
@@ -384,6 +383,9 @@ export function createWebsocketHandler(
             // once closed or expired it stops backfilling the replay owner entirely.
             const retainedScope = ws.data.replayScope;
             const replayScope = retainedScope && connectionReplayScopeLive(retainedScope) ? retainedScope : undefined;
+            const retainedAgyAcpSeed = ws.data.agyAcpPrincipalSeed;
+            // A revoked keyed connection must not fall back to the home-local namespace.
+            const agyAcpPrincipalSeed = isAgyAcpPrincipalSeedCurrent(retainedAgyAcpSeed, config) ? retainedAgyAcpSeed : null;
             const response = await handleResponses(req, config, logCtx, {
               advisorAdmissionPolicy,
               ...(wsAdmission ? { admission: wsAdmission } : {}),
@@ -391,6 +393,8 @@ export function createWebsocketHandler(
               // must not become this connection's retained replay owner.
               ...(replayPrincipal ? { replayPrincipal } : {}),
               ...(replayScope ? { replayScope } : {}),
+              agyAcpPrincipalSeed,
+              agyAcpDisallowFirstTurn: ws.data.agyAcpDisallowFirstTurn,
               forceEmptyResponseId: true,
               inboundTransport: "websocket",
               nativeControl,

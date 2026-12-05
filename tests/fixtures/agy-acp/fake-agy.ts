@@ -29,11 +29,21 @@ process.stdin.on("data", (chunk: string) => {
     const frame = JSON.parse(buffer.slice(0, index));
     buffer = buffer.slice(index + 1);
     if (process.env.AGY_FAKE_METHODS_FILE) appendFileSync(process.env.AGY_FAKE_METHODS_FILE, `${frame.method}\n`);
-    if (frame.method === "initialize") write({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
-    else if (frame.method === "session/new") write({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "fake-1", configOptions: config } });
+    if (frame.method === "initialize") {
+      const reply = () => write({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+      const gate = process.env.AGY_FAKE_INIT_GATE;
+      if (gate && existsSync(gate)) {
+        const wait = setInterval(() => {
+          if (existsSync(gate)) return;
+          clearInterval(wait);
+          reply();
+        }, 10);
+      } else reply();
+    }
+    else if (frame.method === "session/new") write({ jsonrpc: "2.0", id: frame.id, result: { sessionId: `fake-${crypto.randomUUID()}`, configOptions: config } });
     else if (frame.method === "session/resume") {
-      if (frame.params.sessionId !== "fake-1") throw new Error("unexpected fixture session ID");
-      write({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "fake-1", configOptions: config } });
+      if (!frame.params.sessionId.startsWith("fake-")) throw new Error("unexpected fixture session ID");
+      write({ jsonrpc: "2.0", id: frame.id, result: { sessionId: frame.params.sessionId, configOptions: config } });
     }
     else if (frame.method === "session/set_config_option") {
       config = config.map(option => option.id === frame.params.configId ? { ...option, currentValue: frame.params.value } : option);
@@ -42,8 +52,15 @@ process.stdin.on("data", (chunk: string) => {
       write({ jsonrpc: "2.0", id: frame.id, result: { configOptions: config } });
     } else if (frame.method === "session/prompt") {
       const update = (sessionUpdate: string, text: string) =>
-        write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-1", update: { sessionUpdate, content: { type: "text", text } } } });
-      const prompt = frame.params.prompt[0].text;
+        write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: frame.params.sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
+      const prompt: string = frame.params.prompt[0].text;
+      const summary = prompt.match(/fixture summary source ([12])/);
+      if (summary && prompt.includes("You are a context summarization assistant.")) {
+        update("agent_message_chunk", `fixture summary ${summary[1]} for ${config[0]!.currentValue}`);
+        write({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } });
+        continue;
+      }
+      if (prompt.includes("fixture uncertain prompt")) process.exit(27);
       if (prompt.includes("fixture refusal")) {
         write({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "refusal", usage: { inputTokens: 7, outputTokens: 2 } } });
         continue;
@@ -54,7 +71,9 @@ process.stdin.on("data", (chunk: string) => {
       } else {
         update("agent_message_chunk", `fake acp answer for ${config[0]!.currentValue}`);
       }
-      write({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } });
+      const usage = prompt.includes("fixture auto threshold") && !prompt.includes("You are a context summarization assistant.")
+        ? { inputTokens: 115_000, outputTokens: 25 } : { inputTokens: 1000, outputTokens: 25 };
+      write({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn", usage } });
     }
   }
 });

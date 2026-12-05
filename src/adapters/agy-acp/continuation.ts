@@ -1,10 +1,17 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { assertNotRealHomeUnderTest } from "../../lib/test-home-guard";
 import { hardenSecretPath, windowsSecretAclApplies } from "../../lib/windows-secret-acl";
 import type { OcxMessage, OcxParsedRequest } from "../../types";
+import { isAgyFreshTranscript } from "./first-turn";
+import { durableAgyAcpPrincipal } from "./principal";
+import { confirmedSummary, plainMessageText, projectedSummary, scopedSummaryDigest } from "./compaction";
+
+const RECENT_MESSAGE_LIMIT = 256;
+const SUMMARY_ATTEMPT_TTL_MS = 5 * 60_000;
+const SUMMARY_TABLE_LIMIT = 2048;
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -22,18 +29,68 @@ export interface SessionCursor {
   count: number;
   digest: string;
   answer: string;
+  recent?: string[];
+  summary?: string;
   answerMayBeOmitted?: true;
   tool?: { host: string; native: string };
 }
 
 export function sessionCursor(messages: readonly OcxMessage[], answer: string, tool?: SessionCursor["tool"], answerMayBeOmitted = false): SessionCursor {
+  const first = messages.find(message => message.role !== "developer");
+  const summary = first?.role === "user" ? projectedSummary(plainMessageText(first) ?? "") : undefined;
   return { count: messages.length, digest: transcriptDigest(messages), answer: digest(answer),
+    recent: messages.slice(-RECENT_MESSAGE_LIMIT).map(message => transcriptDigest([message])),
+    ...(summary ? { summary: digest(summary) } : {}),
     ...(answerMayBeOmitted ? { answerMayBeOmitted: true } : {}), ...(tool ? { tool } : {}) };
 }
 
+/** A summary receipt alone never selects or changes a conversation. Establish the existing
+ * conversation's retained suffix first, including the last accepted assistant answer. */
+export function compactedContinuation(parsed: OcxParsedRequest, rawCursor: string | null, secret: string, scope: string,
+  hasSummary: (proof: string) => boolean): boolean {
+  const body = parsed._rawBody as { background?: unknown; conversation?: unknown; previous_response_id?: unknown } | undefined;
+  if (!rawCursor || parsed.previousResponseId || parsed._compactionRequest || parsed._cursorConversationId
+    || parsed._cursorIsolateConversation || (body?.background !== undefined && body.background !== false)
+    || body?.conversation !== undefined || body?.previous_response_id !== undefined) return false;
+  const cursor = JSON.parse(rawCursor) as SessionCursor | null;
+  const recent = cursor?.recent;
+  if (!cursor || !recent?.length || !Array.isArray(recent) || recent.length > RECENT_MESSAGE_LIMIT
+    || cursor.tool || cursor.answerMayBeOmitted || cursor.answer === digest("")) return false;
+  const messages = parsed.context.messages;
+  const beginning = messages.findIndex(message => message.role !== "developer");
+  const projected = messages[beginning];
+  const summary = projected?.role === "user" ? projectedSummary(plainMessageText(projected) ?? "") : undefined;
+  if (!summary || messages.at(-1)?.role !== "user" || beginning + 2 >= messages.length) return false;
+  // The newest user message is unsent. The earlier messages must end in the
+  // acknowledged answer, preceded by an exact suffix of the previous input.
+  let answer = "";
+  let verified = false;
+  for (let i = messages.length - 2; i >= beginning + 1; i--) {
+    const previous = messages[i];
+    if (previous?.role !== "assistant" || previous.content.some(part => part.type !== "text" && part.type !== "thinking")) break;
+    answer = previous.content.map(part => part.type === "text" ? part.text : "").join("") + answer;
+    const kept = messages.slice(beginning + 1, i);
+    if (digest(answer) === cursor.answer && kept.length < cursor.count && kept.length <= recent.length
+      && kept.every((message, n) => transcriptDigest([message]) === recent[recent.length - kept.length + n])) {
+      verified = true;
+      break;
+    }
+  }
+  return verified && confirmedSummary(summary,
+    part => hasSummary(scopedSummaryDigest(secret, scope, "answer", part)),
+    part => digest(part) === cursor.summary);
+}
+
 /** Validate ownership outside this function; here we validate the actual append-only transcript. */
-export function continuationInput(parsed: OcxParsedRequest, cursor: SessionCursor | null): OcxParsedRequest | undefined {
-  if (!cursor) return parsed; // The original session was created, but no prompt was sent.
+export function continuationInput(parsed: OcxParsedRequest, storedCursor: string | null): OcxParsedRequest | undefined {
+  // SQL NULL marks a saved session whose first prompt has not been sent.
+  if (storedCursor === null) return isAgyFreshTranscript(parsed) ? parsed : undefined;
+  const cursor = JSON.parse(storedCursor) as SessionCursor | null;
+  if (!cursor || !Number.isSafeInteger(cursor.count) || cursor.count < 1
+    || !/^[a-f0-9]{64}$/.test(cursor.digest) || !/^[a-f0-9]{64}$/.test(cursor.answer)
+    || (cursor.answerMayBeOmitted !== undefined && cursor.answerMayBeOmitted !== true)
+    || (cursor.tool !== undefined && (typeof cursor.tool?.host !== "string" || !cursor.tool.host
+      || typeof cursor.tool?.native !== "string" || !cursor.tool.native))) return;
   const messages = parsed.context.messages;
   if (messages.length <= cursor.count || transcriptDigest(messages.slice(0, cursor.count)) !== cursor.digest) return;
   let start = cursor.count;
@@ -55,10 +112,15 @@ export function continuationInput(parsed: OcxParsedRequest, cursor: SessionCurso
   return { ...parsed, context: { ...parsed.context, messages: tail } };
 }
 
-export function sessionKey(parsed: OcxParsedRequest): string | undefined {
-  const owner = parsed._admissionPrincipalId;
+export function agyAcpThreadId(parsed: OcxParsedRequest): string | undefined {
   const thread = parsed._agyAcpThreadId ?? parsed._codexOwnThreadId;
-  if (owner && thread && thread.length <= 512 && !parsed._cursorIsolateConversation) return digest([owner, thread]);
+  if (thread && thread.length <= 512) return thread;
+}
+
+export function sessionKey(parsed: OcxParsedRequest, principalSecret: string): string | undefined {
+  const owner = durableAgyAcpPrincipal(principalSecret, parsed._agyAcpPrincipalSeed);
+  const thread = agyAcpThreadId(parsed);
+  if (owner && thread && !parsed._cursorIsolateConversation) return digest([owner, thread]);
 }
 
 export function newSessionLease(): string {
@@ -86,17 +148,54 @@ export function openAgySessionStore(home: string) {
     if (!hardenSecretPath(path, { required: true }).ok) throw new Error("private ACP session store unavailable");
   } else chmodSync(path, 0o600);
   const db = new Database(path, { create: false, readwrite: true });
+  let principalSecret: string;
   try {
     db.exec(`PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS agy_sessions (
         key TEXT PRIMARY KEY, scope TEXT NOT NULL, id TEXT, cursor TEXT, lease TEXT,
         phase TEXT NOT NULL CHECK (phase IN ('creating', 'ready', 'preparing', 'sending'))
+      );
+      CREATE TABLE IF NOT EXISTS agy_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1), secret TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agy_summary_receipts (proof TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS agy_summary_attempts (proof TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS agy_rotations (
+        key TEXT NOT NULL, previous_id TEXT NOT NULL, cursor_hash TEXT NOT NULL, lease TEXT NOT NULL, candidate_id TEXT,
+        PRIMARY KEY (key, previous_id, cursor_hash)
       )`);
+    const selectSecret = db.query<{ secret: string }, [number]>("SELECT secret FROM agy_meta WHERE id=1");
+    if (!selectSecret.get(1)) db.run("INSERT OR IGNORE INTO agy_meta (id, secret) VALUES (1, ?)", [randomBytes(32).toString("hex")]);
+    const secretRow = selectSecret.get(1);
+    if (!secretRow || !/^[a-f0-9]{64}$/.test(secretRow.secret)) throw new Error("invalid ACP principal secret");
+    principalSecret = secretRow.secret;
   } catch (error) { db.close(); throw error; }
   type Row = { scope: string; id: string | null; cursor: string | null; lease: string | null; phase: "creating" | "ready" | "preparing" | "sending" };
   const select = db.query<Row, [string]>("SELECT scope, id, cursor, phase, lease FROM agy_sessions WHERE key=?");
+  const selectReceipt = db.query<{ proof: string }, [string]>("SELECT proof FROM agy_summary_receipts WHERE proof=?");
+  const reserveSummary = db.transaction((proof: string, now: number) => {
+    db.run("DELETE FROM agy_summary_attempts WHERE expires<=?", [now]);
+    const count = db.query<{ n: number }, []>("SELECT count(*) AS n FROM agy_summary_attempts").get();
+    if (!count || count.n >= SUMMARY_TABLE_LIMIT) return false;
+    return db.run("INSERT OR IGNORE INTO agy_summary_attempts VALUES (?, ?)", [proof, now + SUMMARY_ATTEMPT_TTL_MS]).changes === 1;
+  });
+  const recordSummary = db.transaction((proof: string, now: number) => {
+    // Keep the existing column for database compatibility. Its timestamp now sorts
+    // receipts for bounded eviction; a completed summary is not a request lease.
+    db.run("INSERT OR REPLACE INTO agy_summary_receipts VALUES (?, ?)", [proof, now]);
+    db.run("DELETE FROM agy_summary_receipts WHERE proof IN (SELECT proof FROM agy_summary_receipts ORDER BY expires DESC LIMIT -1 OFFSET ?)", [SUMMARY_TABLE_LIMIT]);
+  });
+  const settleRotation = db.transaction((key: string, lease: string, oldId: string, newId: string, cursor: SessionCursor) => {
+    if (db.run(`UPDATE agy_sessions SET id=?, cursor=?, phase='ready', lease=NULL
+      WHERE key=? AND lease=? AND id=? AND phase='preparing' AND EXISTS
+        (SELECT 1 FROM agy_rotations WHERE key=? AND previous_id=? AND lease=? AND candidate_id=?)`,
+    [newId, JSON.stringify(cursor), key, lease, oldId, key, oldId, lease, newId]).changes !== 1) return false;
+    db.run("DELETE FROM agy_rotations WHERE key=? AND previous_id=?", [key, oldId]);
+    return true;
+  });
   return {
     close: () => db.close(),
+    principalSecret,
     get(key: string) {
       const row = select.get(key);
       // Nothing can have been sent in this phase. Compare the exact lease so a
@@ -119,6 +218,17 @@ export function openAgySessionStore(home: string) {
       "UPDATE agy_sessions SET phase='sending' WHERE key=? AND lease=? AND phase='preparing'", [key, lease]).changes === 1,
     settlePrompt: (key: string, lease: string, cursor: SessionCursor) => db.run(
       "UPDATE agy_sessions SET cursor=?, phase='ready', lease=NULL WHERE key=? AND lease=? AND phase='sending'", [JSON.stringify(cursor), key, lease]).changes === 1,
+    reserveSummary: (proof: string) => reserveSummary.immediate(proof, Date.now()),
+    recordSummary: (proof: string) => recordSummary.immediate(proof, Date.now()),
+    hasSummary: (proof: string) => !!selectReceipt.get(proof),
+    reserveRotation: (key: string, oldId: string, cursor: string, lease: string) => db.run(
+      `INSERT OR IGNORE INTO agy_rotations (key, previous_id, cursor_hash, lease) SELECT key, id, ?, ? FROM agy_sessions
+      WHERE key=? AND id=? AND lease=? AND cursor=? AND phase='preparing'`, [digest(cursor), lease, key, oldId, lease, cursor]).changes === 1,
+    bindRotation: (key: string, oldId: string, lease: string, id: string) => db.run(
+      "UPDATE agy_rotations SET candidate_id=? WHERE key=? AND previous_id=? AND lease=? AND candidate_id IS NULL",
+      [id, key, oldId, lease]).changes === 1,
+    settleRotation: (key: string, lease: string, oldId: string, id: string, cursor: SessionCursor) =>
+      settleRotation.immediate(key, lease, oldId, id, cursor),
   };
 }
 

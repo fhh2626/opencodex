@@ -6,11 +6,13 @@
  * protocol-specific parts (frame shapes, error bodies) stay in each ingress.
  */
 import { isUnattendedAgyAcpHttpTurn } from "../adapters/agy-acp/policy";
+import { isAgyOrdinaryProvenance } from "../adapters/agy-acp/first-turn";
 import { parseRetryAfterMs } from "../combos";
 import type { AdmissionLease } from "../lib/admission";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
 import type { OcxConfig } from "../types";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
+import { resolveAgyAcpPrincipalSeed } from "./agy-acp-principal";
 import { resolveContextPrincipal, type DataPlaneAdmission } from "./auth-cors";
 import { handleChatCompletions } from "./chat-completions";
 import type { NativeFinalLog } from "./native-final-log";
@@ -41,7 +43,8 @@ export function handleNativeChat(
   return handleChatCompletions(internal, config, logCtx, {
     ...ids, suppressProtocolTrace: true, agyAcpUnattendedHttpTurn,
     replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, ids.admission) },
-    agyAcpExplicitNew: req.headers.get("x-opencodex-agy-new-session") === "true",
+    agyAcpPrincipalSeed: resolveAgyAcpPrincipalSeed(req, config, ids.admission),
+    agyAcpDisallowFirstTurn: !isAgyOrdinaryProvenance(originalBody, req.headers),
   });
 }
 

@@ -163,7 +163,8 @@ const VALID_ACP_IMAGE_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 /** Preserve the transcript positions of images, including MCP tool results.
  * Compact text with the existing history policy before substituting image bytes.
  */
-export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean, prefix?: string, requireAll = false): AcpPromptBlock[] {
+export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean, prefix?: string, requireAll = false,
+  budget = MAX_ACP_PROMPT_BYTES): AcpPromptBlock[] {
   const images: string[] = [];
   let totalImageBytes = 0;
   const marker = crypto.randomUUID();
@@ -180,7 +181,7 @@ export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean
   });
   const pattern = new RegExp(marker + "(\\d+)" + marker, "g");
   const text = buildAcpPrompt({ ...parsed, context: { ...parsed.context, messages } }, includeSystem, images.length ? pattern : undefined,
-    MAX_ACP_PROMPT_BYTES - (prefix ? Buffer.byteLength(prefix) + 2 : 0), requireAll);
+    budget - (prefix ? Buffer.byteLength(prefix) + 2 : 0), requireAll);
   const blocks: AcpPromptBlock[] = [];
   if (prefix) blocks.push({ type: "text", text: prefix + "\n\n" });
   let offset = 0;

@@ -34,7 +34,7 @@ import { buildCompactV1Output, COMPACT_PROMPT, decodeCompactionSummary, extractC
 import { applyReasoningRetention, appendRetentionNotice, type ReasoningRetentionResult } from "../../responses/reasoning-retention";
 import { FORWARD_HEADERS, sanitizeReasoningInputContent } from "../../adapters/openai-responses";
 import { isUnattendedAgyAcpHttpTurn } from "../../adapters/agy-acp/policy";
-import { agyAcpPreflightResponse } from "./agy-acp-preflight";
+import { directAgyAcpCompactRefusal } from "./agy-acp-preflight";
 import { repairUrlCitationAnnotations, stripProviderInputItemMetadata } from "../../adapters/openai-responses/request-strips";
 import { expandPreviousResponseInput, previousResponseProviderState, rememberResponseState } from "../../responses/state";
 import { repairLegacyDottedToolCallNames } from "../../responses/legacy-dotted-tool-name-repair";
@@ -1823,19 +1823,8 @@ export async function handleResponsesCompact(
   // ROUTED model: run the v2 synthetic-compaction turn internally (appends COMPACT_PROMPT, no
   // tools) and decode the resulting ocx1 envelope into plain v1 replacement-history items.
   const agyAcpUnattendedHttpTurn = isUnattendedAgyAcpHttpTurn(req.headers, raw);
-  // ACP cannot summarize in the live chat or silently allocate a separate session.
-  // Refuse direct ACP routes before the routed compaction or its reasoning archive.
-  if (!route.combo && route.routeKind !== "policy" && route.provider.adapter === "agy-acp") {
-    const refusal = agyAcpPreflightResponse({
-      adapterName: route.provider.adapter, requestHeaders: req.headers, forwardHeaders: req.headers,
-      body: raw, unattendedHttpTurn: agyAcpUnattendedHttpTurn, comboAttempt: false, internalDecisionCall: false, subagentFallback: false, logCtx,
-    });
-    if (refusal) return refusal;
-    return Response.json({ error: {
-      type: "invalid_request_error", code: "agy_acp_compaction_unsupported",
-      message: "Use another provider for manual compaction. Antigravity ACP does not open a separate background session or compact the live chat in place.",
-    } }, { status: 400 });
-  }
+  const agyRefusal = directAgyAcpCompactRefusal(route, req.headers, raw, agyAcpUnattendedHttpTurn, logCtx);
+  if (agyRefusal) return agyRefusal;
   const rawInputItems = Array.isArray(raw.input) ? (raw.input as unknown[]) : [];
   // Keep readable reasoning local until success, outside the summarizer request.
   // Opaque compaction responses below keep their original protocol and ciphertext.

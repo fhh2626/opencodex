@@ -178,6 +178,13 @@ export interface HandleResponsesOptions {
    */
   replayPrincipal?: Readonly<{ clientPrincipalId: string | undefined }>;
   /**
+   * Internal memory-only Antigravity ACP ownership seed captured before a translated or WebSocket
+   * ingress drops caller credential headers. Never populated from client data.
+   */
+  agyAcpPrincipalSeed?: string | null;
+  /** Ingress saw a retry or other non-ordinary provenance before translating the request. */
+  agyAcpDisallowFirstTurn?: boolean;
+  /**
    * Internal connection-owned replay scope minted by the /v1/responses WebSocket upgrade for an
    * unidentified loopback caller (src/responses/state/connection-scope.ts). Memory-only, bound to
    * that socket's handshake thread, never sent to the client. It backfills only the replay owner

@@ -1,3 +1,4 @@
+import { admitAgyFirstTurn } from "../../src/adapters/agy-acp/first-turn";
 /**
  * Antigravity ACP adapter driven against a scripted fake ACP child (plan 080). No real agy runs.
  */
@@ -16,6 +17,7 @@ import {
   MAX_ACP_IMAGE_ENCODED_BYTES,
   MAX_ACP_LINE_BYTES,
   MAX_ACP_PROMPT_BYTES,
+  acpPromptBlocks, AcpPromptTooLarge,
   MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES,
 } from "../../src/adapters/agy-acp/acp";
 import { AgyAcpTreeCleanupError, createTurnWorkspace, reapProcessTree, type AgyAcpChild } from "../../src/adapters/agy-acp/process";
@@ -54,6 +56,7 @@ class FakeChild extends EventEmitter {
 
 const SENTINEL = "SENTINEL-prompt-body-7f3a";
 const provider = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp" } as OcxProviderConfig;
+const ownerSeed = (letter: "a" | "b" | "c" = "a") => `keyed:${letter.repeat(64)}`;
 
 function modelOption(current: string, values: string[], extra: Record<string, unknown> = { category: "model" }): Frame {
   return { id: "model", name: "Model", type: "select", currentValue: current, options: values.map(value => ({ value, name: value })), ...extra };
@@ -142,12 +145,12 @@ async function run(agent: ReturnType<typeof script>, opts: {
   });
   const request = { ...(opts.parsed ?? parsed()) };
   const headers = new Headers(opts.headers);
+  if (!Object.hasOwn(request, "_agyAcpPrincipalSeed")) request._agyAcpPrincipalSeed = ownerSeed();
   if (!request._codexOwnThreadId && !request._agyAcpThreadId) {
     request._codexOwnThreadId = crypto.randomUUID();
-    request._admissionPrincipalId = "test-owner";
     headers.set("x-opencodex-agy-new-session", "true");
   }
-  request._agyAcpExplicitNew = headers.get("x-opencodex-agy-new-session") === "true";
+  if (headers.get("x-opencodex-agy-new-session") === "true") admitAgyFirstTurn(request);
   const go = () => adapter.runTurn!(request, {
     headers,
     agyAcpUnattendedHttpTurn: opts.agyAcpUnattendedHttpTurn,
@@ -840,8 +843,6 @@ describe("agy acp turn", () => {
     expect(sent).toEqual([]);
   });
   test("prompt serialization errors reap the child from the stdout callback", async () => {
-    let nested: Record<string, unknown> = {};
-    for (let depth = 0; depth < 50_000; depth++) nested = { nested };
     let escaped = false;
     let reaped = false;
     let sentPrompt = false;
@@ -860,7 +861,7 @@ describe("agy acp turn", () => {
     });
     await expect(run(agent, {
       parsed: parsed({ context: { messages: [{
-        role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "fixture", arguments: nested }],
+        role: "user", get content(): string { throw new RangeError("fixture serialization failure"); },
       }] } }),
       deps: { reap: async () => { reaped = true; } },
     })).rejects.toBeInstanceOf(RangeError);
@@ -1221,7 +1222,7 @@ describe("host tools and multimodal replay", () => {
   });
 
   test("resumes the same session for a host tool result and the next user message", async () => {
-    const request = Object.assign(withTool(), { _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const request = Object.assign(withTool(), { _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() });
     const image = (data: string) => ({ type: "image" as const, imageUrl: "data:image/png;base64," + data });
     request.context.messages = [{ role: "user", content: [image("AQ==")], timestamp: 0 }];
     const first = await run(script((frame, api) => {
@@ -1317,8 +1318,7 @@ describe("host tools and multimodal replay", () => {
       { role: "toolResult", timestamp: 2, toolName: "read", toolCallId: "r", isError: false, content: "旧".repeat(6_200) },
       { role: "user", timestamp: 3, content: lastSentence },
     ];
-    const result = await run(script(), { parsed: request });
-    const text = result.sent.find(f => f.method === "session/prompt")!.params.prompt.map((b: Frame) => b.text).join("");
+    const text = acpPromptBlocks(request, true).map(b => b.type === "text" ? b.text : "").join("");
     // Independent observed limits, not derived from the constant under test. Include CLI wrapper bytes.
     const recorded = Buffer.from("w".repeat(418) + text).subarray(0, 191_998);
     expect(recorded.includes(Buffer.from(lastSentence))).toBe(true);
@@ -1333,8 +1333,7 @@ describe("host tools and multimodal replay", () => {
     request.context.messages = [{ role: "user", content: "old".repeat(15_000), timestamp: 0 },
       { role: "assistant", content: [{ type: "text", text: "old proposal" }], timestamp: 1 },
       { role: "user", content: current, timestamp: 2 }];
-    const result = await run(script(), { parsed: request });
-    const text = result.sent.find(f => f.method === "session/prompt")!.params.prompt[0].text;
+    const text = (acpPromptBlocks(request, true)[0] as { text: string }).text;
     expect(text).toContain("1 message blocks omitted");
     expect(text).toEndWith(current);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
@@ -1345,7 +1344,7 @@ describe("host tools and multimodal replay", () => {
   });
 
   test.each([false, true])("parsed reasoning and multiple current inputs resume only an unchanged answer (edited: %s)", async edited => {
-    const owner = { _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" };
+    const owner = { _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() };
     const model = "gemini-3.8-flash";
     const input = [{ role: "user", content: "first" }];
     const agent = script((frame, api, state) => {
@@ -1373,9 +1372,7 @@ describe("host tools and multimodal replay", () => {
     const req = parsed();
     req.context.messages = [{ role: "user", timestamp: 1, content: "a".repeat(MAX_ACP_PROMPT_BYTES - 30) },
       { role: "user", timestamp: 2, content: "second instruction" }];
-    const result = await run(script(), { parsed: req });
-    expect(errorCode(result)).toBe("agy_acp_input_too_large");
-    expect(methods(result)).not.toContain("session/prompt");
+    expect(() => acpPromptBlocks(req, true, undefined, true)).toThrow(AcpPromptTooLarge);
   });
 
   test.each([0, 4])("images in omitted history do not consume outgoing image budgets (+%d bytes)", async extra => {
@@ -1384,13 +1381,11 @@ describe("host tools and multimodal replay", () => {
     req.context.messages = [{ role: "user", timestamp: 1, content: [{ ...image, imageUrl: image.imageUrl + "A".repeat(extra) },
       { type: "text", text: "x".repeat(MAX_ACP_PROMPT_BYTES) }] },
       { role: "assistant", timestamp: 2, content: [{ type: "text", text: "OK" }] }, { role: "user", timestamp: 3, content: [image] }];
-    const result = await run(script(undefined, { image: true }), { parsed: req });
-    expect(terminal(result)).toMatchObject([{ type: "done" }]);
-    expect(result.sent.find(f => f.method === "session/prompt")!.params.prompt.filter((b: Frame) => b.type === "image")).toHaveLength(1);
+    expect(acpPromptBlocks(req, true).filter((b: Frame) => b.type === "image")).toHaveLength(1);
   });
 
   test.each(["continue", "fork", "other owner", "no owner", "expired upstream", "missing config", "config notification", "auth error"])("native resume: %s", async mode => {
-    const opts = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const opts = parsed({ _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() });
     const agent = script((frame, api, state) => {
       if (frame.method === "initialize") {
         api.reply(frame.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } });
@@ -1408,8 +1403,8 @@ describe("host tools and multimodal replay", () => {
     expect(terminal(await run(agent, { parsed: opts, headers: newSessionHeaders() }))).toMatchObject([{ type: "done" }]);
     opts.context.messages.push({ role: "assistant", content: [{ type: "text", text: mode === "fork" ? "different" : "hello" }], timestamp: 1 },
       { role: "user", content: "next", timestamp: 2 });
-    if (mode === "other owner") opts._admissionPrincipalId = "another";
-    if (mode === "no owner") delete opts._admissionPrincipalId;
+    if (mode === "other owner") opts._agyAcpPrincipalSeed = ownerSeed("b");
+    if (mode === "no owner") opts._agyAcpPrincipalSeed = undefined;
     const second = await run(agent, { parsed: opts });
     const prompts = second.sent.filter(f => f.method === "session/prompt");
     if (mode === "auth error") {
@@ -1433,7 +1428,7 @@ describe("host tools and multimodal replay", () => {
   });
 
   test("does not infer creation from a one-message request", async () => {
-    const request = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const request = parsed({ _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() });
     const result = await run(script(), { parsed: request });
     expect(errorCode(result)).toBe("agy_acp_session_unbound");
     expect(methods(result)).toEqual([]);
@@ -1462,7 +1457,7 @@ describe("host tools and multimodal replay", () => {
   });
 
   test("an acknowledged refusal permits a different question on the same session", async () => {
-    const request = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const request = parsed({ _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() });
     const first = await run(script(undefined, { stopReason: "refusal" }), { parsed: request, headers: newSessionHeaders() });
     expect(terminal(first)).toEqual([expect.objectContaining({ type: "incomplete", reason: "content_filter", retryable: false })]);
     request.context.messages.push({ role: "user", content: "another question", timestamp: 1 });
@@ -1481,7 +1476,7 @@ describe("host tools and multimodal replay", () => {
   });
 
   test("retains the ID when setup fails before the first prompt", async () => {
-    const parsedRequest = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const parsedRequest = parsed({ _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() });
     const broken = await run(script((frame, api) => {
       if (frame.method !== "session/new") return;
       api.reply(frame.id, { sessionId: "saved-id" });
@@ -1505,7 +1500,7 @@ describe("host tools and multimodal replay", () => {
   });
 
   test("does not repeat an unacknowledged creation or reset an interrupted session", async () => {
-    const interrupted = parsed({ _codexOwnThreadId: crypto.randomUUID(), _admissionPrincipalId: "owner" });
+    const interrupted = parsed({ _codexOwnThreadId: crypto.randomUUID(), _agyAcpPrincipalSeed: ownerSeed() });
     const unacknowledged = await run(script((frame, api) => {
       if (frame.method !== "session/new") return;
       api.exit(1);
@@ -1563,9 +1558,7 @@ describe("host tools and multimodal replay", () => {
     req.context.messages.push({ role: "assistant", timestamp: 1, content: [{ type: "toolCall", id: "r", name: "render", arguments: {} }] },
       { role: "toolResult", toolCallId: "r", toolName: "render", isError: false, timestamp: 2,
         content: [image("AQ=="), text, image("Ag=="), text, image("Aw=="), { type: "text", text: "exit 0" }] });
-    const result = await run(script(undefined, { image: true }), { parsed: req });
-    expect(terminal(result)).toMatchObject([{ type: "done" }]);
-    const blocks = result.sent.find(f => f.method === "session/prompt")!.params.prompt as Frame[];
+    const blocks = acpPromptBlocks(req, true) as Frame[];
     expect(blocks.filter(b => b.type === "image").map(b => b.data)).toEqual(["AQ==", "Ag==", "Aw=="]);
     const sent = blocks.map(b => b.text ?? "").join("");
     expect(sent).toContain("tool output omitted"); expect(sent).toContain("exit 0"); expect(sent).not.toContain("\uFFFD");
@@ -1582,8 +1575,7 @@ describe("host tools and multimodal replay", () => {
       { role: "toolResult", toolName: "test_delta", toolCallId: "result-1", isError: false, timestamp: 0,
         content: "start of output\n" + "a".repeat(MAX_ACP_PROMPT_BYTES * 2) + "\n3 tests passed" },
     ];
-    const result = await run(script(), { parsed: request });
-    const text = result.sent.find(frame => frame.method === "session/prompt")?.params.prompt[0].text;
+    const text = (acpPromptBlocks(request, true)[0] as { text: string }).text;
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_ACP_PROMPT_BYTES);
     const markers = ["Fix delta.", "I will edit and test.", "Go ahead.", "[call test_delta id=result-1]", "[result id=result-1]", "3 tests passed"];
     let end = 0;

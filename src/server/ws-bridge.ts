@@ -48,6 +48,9 @@ export interface WsData {
   admission?: DataPlaneAdmission;
   /** Local-only loopback replay identity; revalidated each turn without retaining its secret. */
   replayPrincipal?: HandleResponsesOptions["replayPrincipal"];
+  /** Memory-only ACP ownership seed captured at the handshake; revalidated each turn. */
+  agyAcpPrincipalSeed?: string;
+  agyAcpDisallowFirstTurn?: boolean;
   /**
    * Server-minted connection replay scope for an unidentified loopback socket
    * (src/responses/state/connection-scope.ts): opaque, memory-only, bound to the
@@ -157,6 +160,7 @@ export function buildResponsesWsData(
   client?: UsageClient,
   replayPrincipal?: HandleResponsesOptions["replayPrincipal"],
   replayScope?: ConnectionReplayScope,
+  agyAcpPrincipalSeed?: string,
 ): WsData {
   // Auth is handshake-time only on this path: the per-frame contexts have no
   // request headers left to re-resolve from, so the decision rides along here.
@@ -165,6 +169,7 @@ export function buildResponsesWsData(
     admission,
     ...(replayPrincipal ? { replayPrincipal } : {}),
     ...(replayScope ? { replayScope } : {}),
+    ...(agyAcpPrincipalSeed ? { agyAcpPrincipalSeed } : {}),
     ...(client ? { client } : {}),
     ...(admissionLease ? { admissionLease } : {}),
     ...(sessionLaneId ? { sessionLaneId } : {}),
@@ -190,7 +195,7 @@ export function selectForwardHeaders(
   // WS turns rebuild an HTTP request from this snapshot. Keep original client
   // identity available for the same per-provider policy used by HTTP requests.
   // These are not credentials and do not extend the outbound provider allowlist.
-  for (const name of ["user-agent", "x-codex-app-version", "x-opencodex-agy-new-session"]) {
+  for (const name of ["user-agent", "x-codex-app-version"]) {
     const value = headers.get(name);
     if (value !== null) selected.set(name, value);
   }

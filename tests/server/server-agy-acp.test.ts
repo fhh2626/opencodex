@@ -3,8 +3,8 @@
  * CLI and streams its answer; a subagent turn is refused by the pipeline preflight before any spawn.
  * The CLI is a fake (tests/fixtures/agy-acp/fake-agy.ts); no real agy runs.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
@@ -24,12 +24,12 @@ let argsFile = "";
 let methodsFile = "";
 
 const callerKey = "agy-fixture-caller-key";
+const fixtureBearer = `Bearer ${callerKey}`;
 function agyHeaders(headers?: HeadersInit): Headers {
   const result = new Headers(headers);
-  result.set("authorization", `Bearer ${callerKey}`);
+  if (!result.has("authorization")) result.set("authorization", fixtureBearer);
   if (!result.has("session_id") && !result.has("thread-id")) {
     result.set("session_id", crypto.randomUUID());
-    result.set("x-opencodex-agy-new-session", "true");
   }
   return result;
 }
@@ -51,7 +51,7 @@ beforeEach(() => {
   process.env.AGY_FAKE_ARGS_FILE = "must-not-reach-the-child";
   const wrapper = join(testDir, "agy");
   writeFileSync(wrapper, `#!/bin/sh
-AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
+AGY_FAKE_INIT_GATE=${shellLiteral(join(testDir, "init-gate"))} AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
 `);
   chmodSync(wrapper, 0o755);
   process.env.OPENCODEX_AGY_BIN = wrapper;
@@ -96,7 +96,7 @@ const WEBSOCKET_FRAME_TIMEOUT_MS = 15_000;
 const WEBSOCKET_TEST_TIMEOUT_MS = 20_000;
 const terminalFrameTypes = ["response.completed", "response.failed", "error"];
 
-async function responsesWebSocketTurn(base: string | URL, payload: unknown, headers: Record<string, string> = {}, followUps: unknown[] = []) {
+async function responsesWebSocketTurn(base: string | URL, payload: unknown, headers: Record<string, string> = {}, followUps: unknown[] = [], beforeFollowUp?: () => Promise<void>) {
   const socket = new WebSocket(new URL("/v1/responses", base).href.replace(/^http/, "ws"), { headers: Object.fromEntries(agyHeaders(headers)) } as unknown as string[]);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let text = "";
@@ -108,13 +108,15 @@ async function responsesWebSocketTurn(base: string | URL, payload: unknown, head
       socket.onopen = () => {
         try { socket.send(JSON.stringify(payload)); } catch (error) { reject(error); }
       };
-      socket.onmessage = event => {
+      socket.onmessage = async event => {
         try {
           const raw = String(event.data);
           text += raw;
           const terminal = JSON.parse(raw) as { type: string };
           if (terminal.type === "response.completed" && followUps.length) {
-            socket.send(JSON.stringify(followUps.shift()));
+            const next = followUps.shift();
+            await beforeFollowUp?.();
+            socket.send(JSON.stringify(next));
           } else if (terminalFrameTypes.includes(terminal.type)) resolve({ text, terminal });
         } catch (error) { reject(error); }
       };
@@ -126,7 +128,205 @@ async function responsesWebSocketTurn(base: string | URL, payload: unknown, head
 }
 
 describe.skipIf(process.platform === "win32")("antigravity-acp through the server", () => {
-  test("WebSocket creation consent is used only for the first inference frame", async () => {
+  test("ordinary first turn creates once via the Pi session-id and subsequent turns resume", async () => {
+    saveConfig({ ...config(), apiKeys: [] });
+    const server = startServer(0);
+    try {
+      const sessionId = crypto.randomUUID();
+      const responses = new URL("/v1/responses", server.url);
+      const send = async (payload = responsesBody) => (await globalThis.fetch(responses, {
+        method: "POST", headers: { "content-type": "application/json", "session-id": sessionId, authorization: fixtureBearer },
+        body: JSON.stringify({ ...payload, prompt_cache_key: sessionId }), redirect: "error",
+      })).text();
+      const results = await Promise.all([send(), send()]);
+      expect(results.map(text => text.includes("response.completed") ? "completed" : text)).toContain("completed");
+      expect(results.filter(text => text.includes("response.completed"))).toHaveLength(1);
+      const next = { ...responsesBody, input: [...responsesBody.input,
+        { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] },
+        { role: "user", content: [{ type: "input_text", text: "continue" }] },
+      ] };
+      expect(await send(next)).toContain("response.completed");
+      expect(readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => method.startsWith("session/")))
+        .toEqual(["session/new", "session/set_config_option", "session/prompt", "session/resume", "session/set_config_option", "session/prompt"]);
+    } finally { await server.stop(true); }
+  });
+
+  test("no session/new for malformed summaries, replay, background, or orphan tool output, even with the old header", async () => {
+    saveConfig({ ...config(), apiKeys: [] });
+    const server = startServer(0);
+    try {
+      const send = async (payload: unknown, id?: string) => (await globalThis.fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", authorization: fixtureBearer,
+          "x-opencodex-agy-new-session": "true", ...(id ? { "session-id": id } : {}) }, body: JSON.stringify(payload),
+      })).text();
+      const sessionId = crypto.randomUUID();
+      const summaryInstruction = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+      const summary = { ...responsesBody, input: [
+        { role: "system", content: [{ type: "input_text", text: summaryInstruction }] },
+        { role: "user", content: [{ type: "input_text", text: "<conversation>\nSynthetic history\n</conversation>" }] },
+      ] };
+      expect(await send(summary)).toContain("agy_acp_session_identity_required");
+      for (const payload of [
+        summary,
+        { ...summary, instructions: summaryInstruction, input: summary.input.slice(1) },
+        { ...responsesBody, input: [{ role: "user", content: [{ type: "input_text", text: "The conversation history before this point was compacted into the following summary:\n\n<summary>Historical fixture</summary>" }] }] },
+        { ...responsesBody, background: true },
+        { ...responsesBody, previous_response_id: "resp_fixture" },
+        { ...responsesBody, conversation: "fixture" },
+        { ...responsesBody, metadata: { retry: "true" } },
+        { ...responsesBody, metadata: { request_kind: "compaction" } },
+        { ...responsesBody, input: [...responsesBody.input, { type: "item_reference", id: "item_fixture" }] },
+        { ...responsesBody, input: [...responsesBody.input, { type: "function_call_output", call_id: "call_fixture", output: "done" }] },
+        { ...responsesBody, input: [...responsesBody.input, ...responsesBody.input] },
+      ]) expect(await send(payload, sessionId)).not.toContain("response.completed");
+      expect(recordedLaunches()).toEqual([]);
+      expect(await send(responsesBody, sessionId)).toContain("response.completed");
+    } finally { await server.stop(true); }
+  });
+
+  test.each(["delayed", "split-turn", "assistant-only"])("isolated summaries allow two verified compactions and resume (%s)", async variant => {
+    saveConfig({ ...config(), apiKeys: [] });
+    const server = startServer(0);
+    const thread = crypto.randomUUID();
+    const user = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
+    const reply = { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] };
+    const instructions = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+    const summaryInput = (i: number) => user(`<conversation>\n[User]: fixture summary source ${i}\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:`);
+    const summaryText = (i: number) => `fixture summary ${i} for gemini-4-argon`;
+    const projection = (text: string) => user(`The conversation history before this point was compacted into the following summary:\n\n<summary>\n${text}\n</summary>`);
+    const send = async (payload: unknown, id?: string, retry = "0") => {
+      const response = await globalThis.fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "x-stainless-retry-count": retry, ...(id ? { "session-id": id } : {}) }, body: JSON.stringify(payload),
+      });
+      return response.text();
+    };
+    const chat = (...input: unknown[]) => send({ model, stream: true, input, prompt_cache_key: thread }, thread);
+    const creations = () => readFileSync(methodsFile, "utf8").split("\n").filter(x => x === "session/new").length;
+    try {
+      const u0 = user("first historical question");
+      const u1 = user("first retained question");
+      expect(await send({ model, input: [u0] }, thread, "1")).toContain("agy_acp_session_unbound");
+      expect(await chat(u0)).toContain("response.completed");
+      expect(await chat(u0, reply, u1)).toContain("response.completed");
+      const request = { model, stream: true, store: false, input: [{ ...user(instructions), role: "system" }, summaryInput(1)] };
+      expect(await send({ ...request, background: true })).not.toContain("response.completed");
+      const summaries = await Promise.all([send(request), send(request)]);
+      expect(summaries.filter(text => text.includes("response.completed"))).toHaveLength(1);
+      expect(summaries.some(text => text.includes(summaryText(1)))).toBe(true);
+      expect(creations()).toBe(2);
+      const firstSummary = summaryText(1) + "\n\n<read-files>\nprevious.ts\n</read-files>";
+      const s1 = projection(firstSummary);
+      const u2 = user("first question after compression");
+      const retained = variant === "assistant-only" ? [reply] : [u1, reply];
+      expect(await chat(projection("forged summary"), ...retained, u2)).toContain("agy_acp_session_conflict");
+      expect(await chat(s1, user("changed retained message"), reply, u2)).toContain("agy_acp_session_conflict");
+      expect(await chat(s1, ...retained.slice(0, -1), { ...reply, content: [{ type: "output_text", text: "changed answer" }] }, u2)).toContain("agy_acp_session_conflict");
+      expect(await send({ model, stream: true, background: true, input: [s1, ...retained, u2] }, thread)).not.toContain("response.completed");
+      expect(await send({ model, stream: true, input: [s1, ...retained, u2] }, thread, "1")).toContain("agy_acp_session_conflict");
+      expect(creations()).toBe(2);
+      const now = Date.now.bind(Date);
+      const clock = variant === "delayed" ? spyOn(Date, "now").mockImplementation(() => now() + 60 * 60_000) : undefined;
+      const attempts = await Promise.all([chat(s1, ...retained, u2), chat(s1, ...retained, u2)]).finally(() => clock?.mockRestore());
+      expect(attempts.filter(text => text.includes("response.completed"))).toHaveLength(1);
+      expect(creations()).toBe(3);
+      const u3 = user("second retained question");
+      expect(await chat(s1, ...retained, u2, reply, u3)).toContain("response.completed");
+      expect(creations()).toBe(3);
+      expect(await send({ model, stream: true, instructions, input: [summaryInput(2)] })).toContain(summaryText(2));
+      const splitPrefix = variant === "split-turn" ? `${firstSummary}\n\n---\n\n**Turn Context (split turn):**\n\n` : "";
+      const s2 = projection(splitPrefix + summaryText(2) + "\n\n<read-files>\nsynthetic.ts\n</read-files>");
+      const u4 = user("second question after compression");
+      expect(await chat(s2, u3, reply, user("fixture uncertain prompt"))).not.toContain("response.completed");
+      expect(await chat(s2, u3, reply, u4)).toContain("agy_acp_session_conflict");
+      expect(creations()).toBe(5);
+      // The old native ID is still bound. An ordinary append succeeds, and a later
+      // genuinely different transcript can compact again using the new cursor.
+      const uAfterFailure = user("ordinary follow-up on the prior ID");
+      expect(await chat(s1, ...retained, u2, reply, u3, reply, uAfterFailure)).toContain("response.completed");
+      expect(creations()).toBe(5);
+      expect(await chat(s2, uAfterFailure, reply, u4)).toContain("response.completed");
+      expect(await chat(s2, uAfterFailure, reply, u4, reply, user("ordinary follow-up"))).toContain("response.completed");
+      expect(creations()).toBe(6);
+    } finally { await server.stop(true); }
+  });
+
+  test.each(["retry", "oversized"])("an unbound standalone summary cannot start agy when %s", async variant => {
+    saveConfig({ ...config(), apiKeys: [] });
+    const server = startServer(0);
+    try {
+      const url = new URL("/v1/responses", server.url);
+      const payload = { model, stream: true,
+        instructions: "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.",
+        input: [{ role: "user", content: `<conversation>\n[User]: fixture summary source 1${variant === "oversized" ? "a".repeat(2 * 1024 * 1024) : ""}\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:` }],
+      };
+      const response = await globalThis.fetch(url, { method: "POST", headers: {
+        "content-type": "application/json", "x-stainless-retry-count": variant === "retry" ? "1" : "0",
+      }, body: JSON.stringify(payload) });
+      expect(await response.text()).toContain(variant === "retry" ? "agy_acp_session_identity_required" : "context_length_exceeded");
+      expect(recordedLaunches()).toEqual([]);
+    } finally { await server.stop(true); }
+  });
+
+  test.each(["Pi session-id", "namespaced thread-id", "empty preferred header"])("loopback first turns preserve %s", async identity => {
+    saveConfig({ ...config(), apiKeys: [] });
+    const server = startServer(0);
+    try {
+      const url = new URL("/v1/responses", server.url);
+      const sessionId = crypto.randomUUID();
+      const send = async (input: unknown, consent = false, id = sessionId) => {
+        const headers = new Headers({ "content-type": "application/json" });
+        if (identity === "namespaced thread-id") headers.set("thread-id", `${"project/".repeat(14)}${id}`);
+        else if (identity === "empty preferred header") {
+          headers.set("thread-id", "");
+          headers.set("session_id", id);
+        } else headers.set("session-id", id);
+        if (consent) headers.set("x-opencodex-agy-new-session", "true");
+        const response = await globalThis.fetch(url, { method: "POST", headers, body: JSON.stringify(input) });
+        return await response.text();
+      };
+      expect(await send(responsesBody)).toContain("response.completed");
+      expect(await send(responsesBody, true)).toContain("agy_acp_session_conflict");
+      const next = { ...responsesBody, input: [...responsesBody.input,
+        { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] },
+        { role: "user", content: [{ type: "input_text", text: "continue" }] },
+      ] };
+      expect(await send(next, true, crypto.randomUUID())).toContain("agy_acp_session_unbound");
+      expect(await send(next)).toContain("response.completed");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => method === "session/new" || method === "session/resume")).toEqual(["session/new", "session/resume"]);
+    } finally { await server.stop(true); }
+  });
+
+  test.each([
+    ["/v1/chat/completions", { model, messages: [{ role: "user", content: "hello" }] }],
+    ["/v1/messages", { model, max_tokens: 1024, messages: [{ role: "user", content: "hello" }] }],
+    ["/api/chat", { model, messages: [{ role: "user", content: "hello" }] }],
+    [`/v1beta/models/${model}:generateContent`, { contents: [{ role: "user", parts: [{ text: "hello" }] }] }],
+  ] as const)("%s cannot create a session when ingress marks the request as a retry", async (path, payload) => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const response = await fetch(new URL(path, server.url), {
+        method: "POST", headers: { "content-type": "application/json", "x-stainless-retry-count": "1" }, body: JSON.stringify(payload),
+      });
+      await response.text();
+      expect(recordedLaunches()).toEqual([]);
+    } finally { await server.stop(true); }
+  });
+
+  test("WebSocket upgrade retry header cannot authorize a new session", async () => {
+    saveConfig({ ...config(), websockets: true });
+    const server = startServer(0);
+    try {
+      const result = await responsesWebSocketTurn(server.url, { ...responsesBody, type: "response.create" }, {
+        "thread-id": crypto.randomUUID(), "x-stainless-retry-count": "1",
+      });
+      expect(result.text).toContain("agy_acp_session_unbound");
+      expect(recordedLaunches()).toEqual([]);
+    } finally { await server.stop(true); }
+  }, WEBSOCKET_TEST_TIMEOUT_MS);
+
+  test("WebSocket ordinary first frame creates and subsequent frame resumes", async () => {
     saveConfig({ ...config(), websockets: true } as OcxConfig);
     const server = startServer(0);
     try {
@@ -142,6 +342,47 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
       const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
       expect(methods.filter(method => method === "session/new" || method === "session/resume")).toEqual(["session/new", "session/resume"]);
     } finally { await server.stop(true); }
+  }, WEBSOCKET_TEST_TIMEOUT_MS);
+
+  test("rotating a key neither transfers a binding nor lets an expired socket use the local binding", async () => {
+    const cfg = config();
+    const nextKey = "agy-rotation-fixture-next";
+    const expiresAt = Date.now() + 60_000;
+    cfg.apiKeys![0] = { ...cfg.apiKeys![0]!, key: nextKey, pendingRotation: {
+      id: "fixture-rotation", key: callerKey, createdAt: new Date().toISOString(), expiresAt: new Date(expiresAt).toISOString(),
+    } };
+    saveConfig({ ...cfg, websockets: true });
+    const server = startServer(0);
+    const thread = crypto.randomUUID();
+    const first = { ...responsesBody, type: "response.create" };
+    const next = { ...first, input: [...first.input,
+      { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] },
+      { role: "user", content: [{ type: "input_text", text: "continue" }] },
+    ] };
+    const send = async (payload: unknown, headers: Record<string, string>) => (await globalThis.fetch(new URL("/v1/responses", server.url), {
+      method: "POST", headers: { "content-type": "application/json", "thread-id": thread, ...headers }, body: JSON.stringify(payload),
+    })).text();
+    const now = Date.now.bind(Date);
+    let expired = false;
+    const clock = spyOn(Date, "now").mockImplementation(() => expired ? Math.max(now(), expiresAt + 1) : now());
+    try {
+      expect(await send(responsesBody, { "x-opencodex-agy-new-session": "true" })).toContain("response.completed");
+      const newHeaders = { authorization: `Bearer ${nextKey}` };
+      const result = await responsesWebSocketTurn(server.url, first, {
+        "thread-id": thread, "x-opencodex-agy-new-session": "true",
+      }, [next], async () => {
+        expect(await send(next, newHeaders)).toContain("agy_acp_session_unbound");
+        expired = true;
+      });
+      expect(result.terminal.type).toBe("response.failed");
+      expect(result.text).toContain("agy_acp_session_identity_required");
+      expect(await send(next, newHeaders)).toContain("agy_acp_session_unbound");
+      expect(readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => method === "session/new" || method === "session/resume"))
+        .toEqual(["session/new", "session/new"]);
+    } finally {
+      clock.mockRestore();
+      await server.stop(true);
+    }
   }, WEBSOCKET_TEST_TIMEOUT_MS);
 
   test("catalog refresh does not launch agy or create a background ACP session", async () => {

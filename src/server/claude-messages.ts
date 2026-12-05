@@ -125,6 +125,8 @@ import {
   type DataPlaneAdmission,
 } from "./auth-cors";
 import type { AdmissionLease } from "../lib/admission";
+import { resolveAgyAcpPrincipalSeed } from "./agy-acp-principal";
+import { isAgyOrdinaryProvenance } from "../adapters/agy-acp/first-turn";
 import { tryClaimNativeMainProfileForTurn } from "../codex/native-main-admission";
 import { CODEX_MAIN_PROFILE_MAINTENANCE_MESSAGE } from "../codex/auth-context";
 import {
@@ -1312,6 +1314,7 @@ async function handleClaudeMessagesWithBudget(
   // BEFORE translation (the translated Anthropic stream has no response.completed
   // frame, so tapping it records a bogus 502 with no usage/cache detail).
   const finalizeNativeLog = createFinalRequestLog(logIds, logCtx).finish;
+  const agyAcpPrincipalSeed = resolveAgyAcpPrincipalSeed(req, config, logIds?.admission);
   // The replay view is a new object; link it so the Advisor factory registered on `config` applies.
   const upstream = await handleResponses(internalReq, linkAdvisorPlanConfig(config, {
     ...buildClaudeReplayConfig(config),
@@ -1341,6 +1344,8 @@ async function handleClaudeMessagesWithBudget(
     advisorAdmissionPolicy,
     // The translated request never forwards the caller credential; resolve the principal first.
     replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
+    ...(agyAcpPrincipalSeed ? { agyAcpPrincipalSeed } : {}),
+    agyAcpDisallowFirstTurn: !isAgyOrdinaryProvenance(anthropicBody, req.headers),
     ...(logIds?.turnAdmissionLease ? { turnAdmissionLease: logIds.turnAdmissionLease } : {}),
     abortSignal: req.signal,
     promptCacheKeyIsSharedCohort: cacheKeySource === "system",

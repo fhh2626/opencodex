@@ -56,6 +56,7 @@ import {
   promotePromptCacheKeySession, reasoningReplayConversationIdFromResponsesRequest,
 } from "../request-log-conversation";
 import { contextPrincipalIdOf, resolveContextPrincipal } from "../auth-cors";
+import { AGY_ACP_REPARSE_FIELDS, captureAgyAcpIngress } from "./agy-acp-preflight";
 import { responseTurnMembership } from "./turn-membership";
 import { resolveSkillsSnapshotScopeKey, snapshotSkillsCatalogInBody } from "./skills-snapshot";
 import {
@@ -262,9 +263,6 @@ export async function prepareResponsesRequest(
   const policyScope = options.policyRequestScope ?? { triedDestinations: new Set<string>() };
   const concreteSelection = options.comboAttempt || options.policyFallbackCandidate !== undefined;
 
-  // The Chat and Anthropic surfaces replay through here with a Responses-shaped body,
-  // so an omitted value means a genuine Responses inbound.
-  const inboundWire = options.inboundWire ?? "responses";
   const translatorBudget = options.translatorBudget;
   const agentTaskRecovery = agentTaskRecoveryConfig(config);
   let body: unknown;
@@ -278,6 +276,7 @@ export async function prepareResponsesRequest(
     }
     return decodeRequestErrorResponse(err, "responses");
   }
+  const { inboundWire, stamp: stampAgyAcpIngress, admit: admitAgyAcpIngress } = captureAgyAcpIngress(options, req, config, body);
   options.responsesInstructionImage ||= responsesHasInstructionImage(body);
   options.responsesFileImage ||= responsesHasFileImage(body);
   // Remove display-only artifact paths before helpers, combo dispatch and upstream replay.
@@ -576,8 +575,7 @@ export async function prepareResponsesRequest(
     if (options.directRequest) parsed = options.directRequest.decode(parsed);
     parsed._nativeReasoningRetention = resolveNativeReasoningRetention(config);
     parsed._admissionPrincipalId = replayPrincipal;
-    parsed._agyAcpThreadId = inboundOwnThreadId ?? (req.headers.get("session_id")?.trim() || req.headers.get("session-id")?.trim() || undefined);
-    parsed._agyAcpExplicitNew = req.headers.get("x-opencodex-agy-new-session") === "true";
+    stampAgyAcpIngress(parsed, inboundOwnThreadId);
     // Capture before route rewrites or hosted sidecars can add tools; replayed catalogs are history.
     // Direct decoders already own current function names (including legacy Chat functions).
     // Project only those names; bridging the conversation would retain its reasoning twice.
@@ -1383,8 +1381,7 @@ export async function prepareResponsesRequest(
             "_cursorClientThreadId",
             "_reasoningReplayScope",
             "_admissionPrincipalId",
-            "_agyAcpThreadId",
-            "_agyAcpExplicitNew",
+            ...AGY_ACP_REPARSE_FIELDS,
             "_nativeReasoningRetention",
             "_cursorIsolateConversation",
             "_codexNewHistory",
@@ -1957,6 +1954,7 @@ export async function prepareResponsesRequest(
       servingPick.writerGeneration, undefined, routeIdentity, admittedPick?.model);
   }
 
+  admitAgyAcpIngress(parsed, route, subagentFallbackSelected, !!memoryModelPhase);
   commitSkillsSnapshot?.();
   return {
     inboundWire,

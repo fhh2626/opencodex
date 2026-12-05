@@ -1129,16 +1129,17 @@ Ultrafast row.
 
 **Targets:** the official Antigravity CLI (`agy acp`, 1.5.3 or newer) as a local child process over the Agent Client
 Protocol v1 (newline-delimited JSON-RPC on stdio).
-**Auth:** the CLI owns its Google sign-in. Use an OpenCodex data-plane API key to identify the caller, even over loopback, and send a stable `thread-id` (or `session_id`) header for the conversation. The OpenCodex key is not sent to agy.
+**Auth:** the CLI owns its Google sign-in. Requests admitted through the local loopback listener can use a shared home-local namespace without adding an OpenCodex key. Other callers must use an admitted data-plane key and have their own namespace. Always send a stable `thread-id`, `session_id`, or `session-id` for the conversation. OpenCodex never sends its key to agy.
 
 The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (including lowercase) from the process that launches it. Set them in the OpenCodex service environment if you run it as a service. `ALL_PROXY` fills in a missing scheme-specific proxy. This applies to model requests and `ocx account agy add`. OpenCodex lists configured models without starting a background ACP session.
 
 - `runTurn` only: each turn starts a private CLI process and opens or resumes an ACP session.
   The model and thinking level are selected through the options the CLI advertises; the selected Gemini model must be
   confirmed before the prompt and stay selected during it, or the turn fails closed.
-- To start a new conversation, send `x-opencodex-agy-new-session: true` on the first request with a fresh thread ID (for WebSocket, on the upgrade for the first inference frame). This applies with or without imported history. A request without consent cannot create a session, even if it contains just one user message. The flag cannot replace an existing binding.
-- OpenCodex saves the returned ID before sending any prompt, in a private SQLite database under `OPENCODEX_HOME`. The binding has no expiry. Subsequent messages and matching tool results only send new content, via `session/resume`. An incompatible history, uncertain send, or failed resume returns an error without creating a replacement. Older OpenCodex versions did not persist ACP IDs, so legacy chats cannot be attached automatically.
-- ACP prompt text has a local budget of 180,000 UTF-8 bytes. An explicitly imported history may omit whole blocks within that budget; normal continuation does not replay old history. The CLI also applies its own limits. Manual compaction must use another provider rather than summarize in the live ACP chat or silently open a second session.
+- Send the first ordinary user message with a fresh, stable thread ID to start a conversation. No extra creation header is required. Imported history, tool results, unrelated background work, and the old creation header cannot open a chat.
+- OpenCodex saves the returned ID before sending any prompt, in a private SQLite database under `OPENCODEX_HOME`. The binding has no expiry. Subsequent messages and matching tool results only send new content, via `session/resume`. An incompatible history, uncertain send, or failed resume returns an error without creating a replacement. Legacy keyed bindings made with a process-local owner cannot be recovered after upgrade: the previous process’s ownership salt was never saved.
+- OpenCodex supports Pi's text-only summary requests over `POST /v1/responses`. The selected model produces summary text in a separate ACP session without a chat binding. The next ordinary turn can replace the underlying ACP session only if it arrives with the existing chat ID, the returned summary text, and verified retained messages from the original chat. It sends the compacted context as the first prompt. The old binding remains in place until that prompt succeeds. A failed or uncertain attempt cannot create another replacement for the same conversation state. OpenCodex neither calls agy's `/compact` command nor deletes prior agy sessions. Other client formats are not inferred from free-text prompts.
+- Ordinary ACP prompt text has a local budget of 180,000 UTF-8 bytes. Standalone summaries and verified post-compaction first prompts have a separate 2 MiB text budget and fail locally rather than omit history. The CLI also applies its own limits. A summary generated outside OpenCodex cannot authorize a session replacement.
 - Permission requests are answered `cancelled`, file system and terminal requests from the CLI are not executed, and
   errors carry fixed text: the CLI's stderr and its error messages are never returned.
 - OpenCodex scans answer and reasoning text for supported credential patterns, including values split across ACP frames.
@@ -1152,8 +1153,8 @@ The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (includ
 - Refuses subagent, spawned-thread, Codex memory and automatic compaction turns, combo members and combo decision calls, and
   subagent-fallback routing. Chat Completions, Responses and Responses Compact return `403 agy_acp_interactive_only`
   for labeled unattended turns. Gemini and Ollama generation routes apply the same policy and
-  return HTTP 403 in their native error format. Responses WebSocket applies the automatic compaction check to each frame. Manual
-  compaction remains available. OpenCodex determines locality from the observed connection and refuses requests carrying
+  return HTTP 403 in their native error format. Responses WebSocket applies the automatic compaction check to each frame.
+  The dedicated Responses Compact endpoint remains unsupported for ACP. OpenCodex determines locality from the observed connection and refuses requests carrying
   recognized forwarding headers. A loopback relay or SSH port forward that adds none can still appear local.
   On the public listener, declare the reverse proxy in `dashboardTrustedProxy` or keep this port out of the relay.
   See the [API-key catalog](/guides/api-key-catalog/#antigravity-cli-acp-local).
