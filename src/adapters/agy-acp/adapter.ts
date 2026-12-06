@@ -721,6 +721,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         const resume = caps?.sessionCapabilities?.resume;
         const canResume = !!resume && typeof resume === "object" && !Array.isArray(resume);
         if (history && !canResume) return finish(historyRejected());
+        if (history?.hasImages && !allowsImage) return finish(invalidRequest("agy_acp_history_unsupported",
+          "This Antigravity CLI did not advertise image input. The historical images were not imported."));
         if (resumeId && !canResume) return openInitializedSession(false);
         const describe = incoming.describeAgyPromptImages;
         if (!allowsImage && describe) {

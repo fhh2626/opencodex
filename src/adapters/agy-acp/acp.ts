@@ -153,12 +153,24 @@ export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean,
   return renderReplay(blocks, budget, imagePattern);
 }
 
-export type AcpPromptBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+export type AcpImageBlock = { type: "image"; data: string; mimeType: string };
+export type AcpPromptBlock = { type: "text"; text: string } | AcpImageBlock;
 export class UnsupportedAcpMedia extends Error {}
 
 const SAFE_ACP_IMAGE_MIME = /^image\/[a-z0-9.+-]+$/i;
 const MAX_ACP_IMAGE_MIME_LENGTH = 64;
 const VALID_ACP_IMAGE_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export function acpInlineImage(url: string): AcpImageBlock {
+  const image = parseDataUrl(url);
+  if (!image || image.mediaType.length > MAX_ACP_IMAGE_MIME_LENGTH || !SAFE_ACP_IMAGE_MIME.test(image.mediaType)
+    || !image.base64 || image.base64.length % 4 === 1 || (image.base64.includes("=") && image.base64.length % 4 !== 0)
+    || !VALID_ACP_IMAGE_BASE64.test(image.base64)) {
+    throw new UnsupportedAcpMedia("Gemini ACP requires inline image attachments in user messages or tool results.");
+  }
+  if (image.base64.length > MAX_ACP_IMAGE_ENCODED_BYTES) throw new UnsupportedAcpMedia("An inline image exceeds the ACP per-image encoded byte limit.");
+  return { type: "image", data: image.base64, mimeType: image.mediaType };
+}
 
 /** Preserve the transcript positions of images, including MCP tool results.
  * Compact text with the existing history policy before substituting image bytes.
@@ -187,19 +199,12 @@ export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     if (match.index > offset) blocks.push({ type: "text", text: text.slice(offset, match.index) });
-    const image = parseDataUrl(images[Number(match[1])]!);
-    if (!image || image.mediaType.length > MAX_ACP_IMAGE_MIME_LENGTH || !SAFE_ACP_IMAGE_MIME.test(image.mediaType)
-      || !image.base64 || image.base64.length % 4 === 1 || (image.base64.includes("=") && image.base64.length % 4 !== 0)
-      || !VALID_ACP_IMAGE_BASE64.test(image.base64)) {
-      throw new UnsupportedAcpMedia("Gemini ACP requires inline image attachments in user messages or tool results.");
-    }
-    const encodedBytes = Buffer.byteLength(image.base64);
-    if (encodedBytes > MAX_ACP_IMAGE_ENCODED_BYTES) throw new UnsupportedAcpMedia("An inline image exceeds the ACP per-image encoded byte limit.");
-    totalImageBytes += encodedBytes;
+    const image = acpInlineImage(images[Number(match[1])]!);
+    totalImageBytes += image.data.length;
     if (totalImageBytes > MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES) {
       throw new UnsupportedAcpMedia("Inline images exceed the ACP aggregate encoded byte limit.");
     }
-    blocks.push({ type: "image", data: image.base64, mimeType: image.mediaType });
+    blocks.push(image);
     offset = match.index + match[0].length;
   }
   if (offset < text.length) blocks.push({ type: "text", text: text.slice(offset) });

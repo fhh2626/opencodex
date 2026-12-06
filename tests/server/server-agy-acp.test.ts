@@ -300,6 +300,47 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
     } finally { await server.stop(true); }
   }), 20_000);
 
+  test("Responses imports a Pi-shaped historical tool image and resumes without replaying it", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const headers = { "content-type": "application/json", "session-id": crypto.randomUUID(), authorization: fixtureBearer };
+    const image = { type: "input_image", image_url: "data:image/png;base64,AQ==" };
+    const input = [
+      { role: "user", content: "old question" },
+      { type: "function_call", call_id: "call_image", name: "fixture", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_image", output: [
+        { type: "input_text", text: "fixture expect native image" }, image, { type: "input_text", text: "text after image" },
+      ] },
+      { role: "assistant", content: "old reply" },
+      ...responsesBody.input,
+    ];
+    const send = async (server: ReturnType<typeof startServer>, messages: unknown[]) => (await globalThis.fetch(new URL("/v1/responses", server.url), {
+      method: "POST", headers, body: JSON.stringify({ ...responsesBody, input: messages }),
+    })).text();
+    let server = startServer(0);
+    try {
+      const refused = await send(server, input);
+      expect(refused).toContain("agy_acp_history_unsupported");
+      expect(refused).toContain("did not advertise image input");
+      expect(readFileSync(methodsFile, "utf8").trim()).toBe("initialize");
+      writeFileSync(join(testDir, "image-capability"), "");
+      const imported = await send(server, input);
+      expect(imported).toContain("response.completed");
+      expect(imported).not.toContain("OCX_HISTORY_RECEIVED");
+      await server.stop(true);
+      server = startServer(0);
+      const tail = [{ role: "assistant", content: "fake acp answer for gemini-4-argon" },
+        { role: "user", content: "fixture expect new text only" }];
+      const changed = input.map(item => item.type === "function_call_output" ? { ...item, output: [
+        ...item.output!.slice(0, 1), { ...image, image_url: "data:image/png;base64,Ag==" }, ...item.output!.slice(2),
+      ] } : item);
+      expect(await send(server, [...changed, ...tail])).toContain("agy_acp_session_conflict");
+      expect(await send(server, [...input, ...tail])).toContain("response.completed");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => /session\/(new|resume|prompt)/.test(method)))
+        .toEqual(["session/new", "session/prompt", "session/prompt", "session/resume", "session/prompt"]);
+    } finally { await server.stop(true); }
+  }), 20_000);
+
   test("legacy creation header vetoes history import on translated HTTP and WebSocket requests", () => withHistoryImportSetting(undefined, async () => {
     saveConfig({ ...config(), websockets: true });
     const server = startServer(0);

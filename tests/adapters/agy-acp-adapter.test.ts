@@ -199,11 +199,12 @@ describe("agy ACP history encoding", () => {
     ] } });
     const history = prepareAgyHistoryImport(request)!;
     expect(history.chunks.length).toBeGreaterThan(1);
+    const text = (blocks: (typeof history.chunks)[number]) => blocks.map(block => block.type === "text" ? block.text : "").join("");
     for (const [i, part] of history.chunks.entries()) {
-      expect(Buffer.byteLength(part)).toBeLessThanOrEqual(144_000);
-      expect(Buffer.byteLength(agyHistoryChunkPrompt(history, i))).toBeLessThan(MAX_ACP_PROMPT_BYTES);
+      expect(Buffer.byteLength(text(part))).toBeLessThanOrEqual(144_000);
+      expect(Buffer.byteLength(text(agyHistoryChunkPrompt(history, i)))).toBeLessThan(MAX_ACP_PROMPT_BYTES);
     }
-    const archive = history.chunks.join("");
+    const archive = history.chunks.map(text).join("");
     expect(archive).not.toContain("provider-private");
     expect(archive.trimEnd().split("\n").map(x => JSON.parse(x))).toEqual([
       { role: "user", content: original },
@@ -214,7 +215,32 @@ describe("agy ACP history encoding", () => {
     expect(history.current.context.messages).toEqual([request.context.messages.at(-1)]);
   });
 
-  test("rejects old media, incomplete calls and oversize archives instead of cutting them", () => {
+  test("keeps native images at their exact positions in a fragmented archive", () => {
+    const user = { role: "user", content: "now", timestamp: 3 } as const;
+    const imageUrl = "data:image/jpeg;base64,AQ==";
+    const before = "前🙂".repeat(22_000);
+    const request = parsed({ context: { messages: [{ role: "user", timestamp: 1, content: [
+      { type: "text", text: before }, { type: "image", imageUrl }, { type: "text", text: "after image" },
+    ] }, { role: "assistant", timestamp: 2, content: [{ type: "text", text: "old reply" }] }, user] } });
+    const history = prepareAgyHistoryImport(request)!;
+    expect(history.hasImages).toBe(true);
+    expect(history.chunks.length).toBe(2);
+    const blocks = history.chunks.flat();
+    const at = blocks.findIndex(part => part.type === "image");
+    expect(blocks[at]).toEqual({ type: "image", mimeType: "image/jpeg", data: "AQ==" });
+    const textOf = (blocks: typeof blocks) => blocks.flatMap(block => block.type === "text" ? [block.text] : []).join("");
+    const left = textOf(blocks.slice(0, at));
+    const right = textOf(blocks.slice(at + 1));
+    expect(left).toBe(`{"role":"user","content":[{"type":"text","text":"${before}"},{"type":"image","mimeType":"image/jpeg"}`);
+    expect(right).toStartWith(',{"type":"text","text":"after image"}]}\n');
+    expect(left + right).not.toContain("AQ==");
+    expect(() => prepareAgyHistoryImport({ ...request, _rawBody: { input: [
+      { role: "user", content: [{ type: "input_image", image_url: "data:image/jpeg;base64,Ag==" }] },
+      { role: "assistant", content: "old reply" }, user,
+    ] } })).toThrow("complete text history");
+  });
+
+  test("rejects unsupported media, incomplete calls and oversize archives instead of cutting them", () => {
     const assistant = { role: "assistant", content: [{ type: "text", text: "old reply" }], timestamp: 2 } as const;
     const user = { role: "user", content: "now", timestamp: 3 } as const;
     const build = (content: OcxParsedRequest["context"]["messages"]) => parsed({ context: { messages: content } });
