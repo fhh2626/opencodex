@@ -43,6 +43,8 @@ export interface IncomingMeta {
   providerFetch?: typeof globalThis.fetch;
   /** Ingress-owned allowance for the acknowledged, bounded ACP import sequence. */
   fundAgyHistoryImport?: (sends: number) => void;
+  /** ACP only: describe a detached copy of the prompt delta after the CLI declines images. */
+  describeAgyPromptImages?: (prompt: OcxParsedRequest, signal: AbortSignal) => Promise<OcxParsedRequest | undefined>;
   /** Synchronous selection fence for adapter-owned sends; call after async setup, before dispatch. */
   beforePhysicalSend?: () => void;
   /** Recheck credential authority without recording a physical dispatch. */

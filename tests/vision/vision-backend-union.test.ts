@@ -137,6 +137,15 @@ describe("management routes: routed union + coherence", () => {
     const cfg = config();
     expect((await putVision(cfg, { backend: "routed", model: "xai/grok-4" })).status).toBe(400);
   });
+  test.each(["antigravity-acp", "my-acp"])("routed vision rejects the interactive ACP selector %s", async provider => {
+    const cfg = config();
+    cfg.providers["antigravity-acp"] = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp",
+      alias: "my-acp", inputModalities: ["text", "image"], models: ["gemini-4-neon"] };
+    const model = `${provider}/gemini-4-neon`;
+    const result = await putVision(cfg, { backend: "routed", model });
+    expect(result.status).toBe(400);
+    expect(cfg.visionSidecar?.model).not.toBe(model);
+  });
   test("GET reports a routed backend's namespaced model verbatim (live-found regression)", async () => {
     const cfg = config({ visionSidecar: { backend: "routed", model: "xai/grok-4.6" } });
     const url = new URL("http://localhost/api/sidecar-settings");

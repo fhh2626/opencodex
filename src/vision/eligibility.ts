@@ -329,6 +329,8 @@ export function visionBackendForCandidate(
   anthropicProviderName?: string,
 ): VisionSidecarBackend | undefined {
   if (candidate.native || candidate.provider === "openai") return "openai";
+  // The ACP transport can take interactive images but is not a vision helper.
+  if (config.providers[candidate.provider]?.adapter === "agy-acp") return undefined;
   // The runtime dispatches through exactly ONE Anthropic provider — the enabled OAuth row
   // with a healthy active account that `findAnthropicVisionProvider` picks. Speaking the
   // Messages wire is not enough: a key-auth row of the same adapter is unreachable, and an

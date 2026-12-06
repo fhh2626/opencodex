@@ -18,6 +18,7 @@ import {
   type VisionSidecarBackend,
 } from "../../vision/eligibility";
 import { pickerVisibleSidecarCandidates } from "../../sidecar/candidates";
+import { previewRouteModel } from "../../router";
 import { sidecarOptionsAuth } from "./web-search-sidecar-options";
 
 /**
@@ -136,6 +137,12 @@ export function visionDescriberIsProvablyBlind(
   if (sep > 0) {
     const provider = requested.slice(0, sep);
     const id = requested.slice(sep + 1);
+    if (config.providers[provider]?.adapter === "agy-acp") return true;
+    // Runtime resolves aliases before deciding whether an interactive-only provider is usable.
+    try {
+      const route = previewRouteModel(config, requested);
+      if ((route.routeKind === "explicit-provider" || route.routeKind === "explicit-account") && route.provider.adapter === "agy-acp") return true;
+    } catch { /* An unknown target still goes through the ordinary capability checks. */ }
     if (modelAcceptsImageInput(config, { provider, id }) === false) return true;
     // A namespaced candidate row (value shape) may also carry the proof.
     return candidates.some(candidate => candidate.provider === provider && candidate.id === id
@@ -162,7 +169,7 @@ export function visionDescriberRejection(
   const anthropic = auth.anthropicProviderName && auth.anthropicProvider
     ? { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config } : undefined;
   return {
-    error: `${field} "${requested}" cannot describe images: it has no image input support, or it is a model the vision sidecar describes FOR.`,
+    error: `${field} "${requested}" cannot describe images: it has no image input support, requires interactive use, or is a model the vision sidecar describes FOR.`,
     // The rejection path is not hot, so it resolves the executor itself rather than
     // making every 400 caller thread one through.
     allowed: visionModelOptionsFrom(config, candidates, anthropic).map(option => option.value),

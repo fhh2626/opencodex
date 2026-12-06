@@ -111,11 +111,12 @@ function responsesVisionPlan(
   { provider, providerName, modelId }: ComboTargetRoute,
   parsed: OcxParsedRequest,
   openAiSidecar: ResolvedOpenAiForwardSidecar | undefined,
+  requiresDescription = false,
 ) {
   const admissionScope = visionAdmissionScope(config, options);
   const plan = planVisionSidecar(responsesVisionConfig({ config, options }), provider, modelId, parsed, openAiSidecar, {
     admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName,
-    admissionScope,
+    admissionScope, requiresDescription,
   });
   if (plan?.backend === "routed") {
     const callerPolicy = options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, admissionScope);
@@ -146,6 +147,32 @@ export async function canDescribeComboImages(
     return plan !== undefined && plan.maxDescriptionsPerTurn > 0;
   } finally {
     openAiSidecar?.releaseProbeLease?.();
+  }
+}
+
+/** The ACP binding and cursor only see original messages, never these prompt projections. */
+export async function describeAgyPromptImages(
+  context: SidecarRequestContext,
+  route: ComboTargetRoute,
+  state: Pick<PreparedResponsesRequest, "selectedForwardHeaders" | "translatorBudget">,
+  prompt: OcxParsedRequest,
+  signal: AbortSignal,
+): Promise<OcxParsedRequest | undefined> {
+  if (signal.aborted || context.options.visionDescribeTerminal || context.options.comboOmitImages) return undefined;
+  const scoped = { ...context, options: { ...context.options, abortSignal: signal } };
+  const openAi = shouldResolveOpenAiVisionSidecar(responsesVisionConfig(scoped), route.provider, route.modelId, prompt,
+    route.providerName, visionAdmissionScope(scoped.config, scoped.options), true)
+    ? await resolveResponsesOpenAiSidecar(scoped, route) : undefined;
+  try {
+    if (signal.aborted) return undefined;
+    const plan = responsesVisionPlan(scoped, route, prompt, openAi, true);
+    if (!plan || plan.maxDescriptionsPerTurn <= 0) return undefined;
+    const projected: OcxParsedRequest = { ...prompt, _rawBody: undefined,
+      context: { ...prompt.context, messages: prompt.context.messages.map(message => ({ ...message })) } };
+    return await describeImagesInPlace(projected, plan, openAi?.headers ?? state.selectedForwardHeaders,
+      signal, openAi?.recordOutcome, state.translatorBudget, true) ? projected : undefined;
+  } finally {
+    openAi?.releaseProbeLease?.();
   }
 }
 

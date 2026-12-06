@@ -68,6 +68,20 @@ test("direct image admission preprocesses proven-negative capability without gue
   )).toBe(true);
 });
 
+test("ACP owns its interactive images and cannot be selected as a vision sidecar", () => {
+  const acp: OcxProviderConfig = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp",
+    models: ["gemini-4-neon"], inputModalities: ["text"] };
+  const config: OcxConfig = { port: 10100, defaultProvider: "routed", providers: { routed: textOnlyProvider, "antigravity-acp": acp },
+    visionSidecar: { enabled: true, backend: "routed", model: "antigravity-acp/gemini-4-neon" } };
+  const request = parsed([{ type: "input_image", image_url: DATA_A }]);
+  expect(requiresVisionPreprocessing(config, acp, "gemini-4-neon", "antigravity-acp")).toBe(false);
+  expect(planVisionSidecar(config, acp, "gemini-4-neon", request, plan().forwardSidecar,
+    { providerName: "antigravity-acp" })).toBeUndefined();
+  expect(shouldResolveOpenAiVisionSidecar(config, textOnlyProvider, "text-model", request, "routed")).toBe(false);
+  expect(planVisionSidecar(config, textOnlyProvider, "text-model", request, plan().forwardSidecar,
+    { providerName: "routed" })).toBeUndefined();
+});
+
 test("routed vision sidecar rejects proven-blind models without guessing unknown configured models", () => {
   const main: OcxProviderConfig = {
     adapter: "openai-chat", baseUrl: "https://main.test/v1", noVisionModels: ["blind"],

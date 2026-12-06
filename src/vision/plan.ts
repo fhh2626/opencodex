@@ -121,14 +121,17 @@ function messagesHaveImage(parsed: OcxParsedRequest): boolean {
  * Any of them can require the vision preprocessor. A genuinely unknown custom model is NOT
  * guessed blind: it keeps the established pass-through behaviour. The provider-only fallback
  * keeps legacy unit callers stable; production dispatch always supplies providerName so the
- * complete capability chain is consulted.
+ * complete capability chain is consulted. ACP is the exception: its adapter gates image
+ * input on the CLI handshake and must validate the original transcript before any projection.
  */
 export function requiresVisionPreprocessing(
   config: Pick<OcxConfig, "providers"> & { customModels?: OcxConfig["customModels"] },
-  provider: Pick<OcxProviderConfig, "noVisionModels" | "modelInputModalities" | "inputModalities" | "modelCapabilities">,
+  provider: Pick<OcxProviderConfig, "noVisionModels" | "modelInputModalities" | "inputModalities" | "modelCapabilities">
+    & Partial<Pick<OcxProviderConfig, "adapter">>,
   modelId: string,
   providerName?: string,
 ): boolean {
+  if (provider.adapter === "agy-acp") return false;
   const runtimeDeclared = Object.hasOwn(provider.modelCapabilities ?? {}, modelId)
     ? provider.modelCapabilities?.[modelId]?.inputModalities
     : undefined;
@@ -184,6 +187,8 @@ function resolveRoutedVisionTarget(config: OcxConfig, callerScope?: AdmissionMod
     if (route.routeKind !== "explicit-provider" && route.routeKind !== "explicit-account") return undefined;
     if (!routedVisionAuthorized(config, route, callerScope)) return { kind: "denied" };
     const provider = resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, "chat");
+    // ACP only serves interactive turns, even when its CLI advertises image input.
+    if (provider.adapter === "agy-acp") return { kind: "denied" };
     if (requiresVisionPreprocessing(config, provider, route.modelId, route.providerName)) return undefined;
     return { kind: "usable", model: routedModel };
   } catch {
@@ -198,8 +203,9 @@ export function shouldResolveOpenAiVisionSidecar(
   parsed: OcxParsedRequest,
   providerName?: string,
   admissionScope?: AdmissionModelScope,
+  requiresDescription = false,
 ): boolean {
-  if (!requiresVisionPreprocessing(config, provider, modelId, providerName) || !messagesHaveImage(parsed)) return false;
+  if ((!requiresDescription && !requiresVisionPreprocessing(config, provider, modelId, providerName)) || !messagesHaveImage(parsed)) return false;
   const cfg = config.visionSidecar ?? {};
   if (cfg.enabled === false) return false;
   if (resolveRoutedVisionTarget(config, admissionScope)) return false;
@@ -240,9 +246,11 @@ export function planVisionSidecar(
     providerName?: string;
     advisorAdmissionPolicy?: CapturedAdmissionPolicy;
     admissionScope?: AdmissionModelScope;
+    /** Adapter already negotiated a negative image-capability result. */
+    requiresDescription?: boolean;
   } = {},
 ): VisionPlan | undefined {
-  if (!requiresVisionPreprocessing(config, provider, modelId, options.providerName)) return undefined;
+  if (!options.requiresDescription && !requiresVisionPreprocessing(config, provider, modelId, options.providerName)) return undefined;
   if (!messagesHaveImage(parsed)) return undefined;
   const cfg = config.visionSidecar ?? {};
   if (cfg.enabled === false) return undefined;

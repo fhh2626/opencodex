@@ -125,6 +125,7 @@ function script(onFrame?: (frame: Frame, api: AgentApi, state: { config: Frame[]
 async function run(agent: ReturnType<typeof script>, opts: {
   parsed?: OcxParsedRequest; headers?: Headers; comboAttempt?: boolean; subagentFallback?: boolean; internalDecisionCall?: boolean; local?: boolean;
   agyAcpUnattendedHttpTurn?: boolean;
+  describeAgyPromptImages?: IncomingMeta["describeAgyPromptImages"];
   deps?: Partial<AgyAcpDeps>; abort?: AbortController; beforeRun?: (child: FakeChild) => void;
   sendAccounting?: Pick<IncomingMeta, "sendBudget" | "beforePhysicalSend" | "onPhysicalSend">;
 } = {}): Promise<Harness> {
@@ -155,6 +156,7 @@ async function run(agent: ReturnType<typeof script>, opts: {
   const go = () => adapter.runTurn!(request, {
     headers,
     agyAcpUnattendedHttpTurn: opts.agyAcpUnattendedHttpTurn,
+    describeAgyPromptImages: opts.describeAgyPromptImages,
     translatorBudget: undefined as never,
     ...(opts.comboAttempt ? { comboAttempt: true } : {}),
     ...(opts.subagentFallback ? { subagentFallback: true } : {}),
@@ -893,7 +895,7 @@ describe("agy acp turn", () => {
     expect(released).toBe(true);
     expect(sent).toEqual([]);
   });
-  test("prompt serialization errors reap the child from the stdout callback", async () => {
+  test.each([false, true])("prompt input errors reap the child from the stdout callback (description available: %s)", async withDescription => {
     let escaped = false;
     let reaped = false;
     let sentPrompt = false;
@@ -914,6 +916,7 @@ describe("agy acp turn", () => {
       parsed: parsed({ context: { messages: [{
         role: "user", get content(): string { throw new RangeError("fixture serialization failure"); },
       }] } }),
+      describeAgyPromptImages: withDescription ? async () => { throw new Error("unexpected description call"); } : undefined,
       deps: { reap: async () => { reaped = true; } },
     })).rejects.toBeInstanceOf(RangeError);
     expect({ escaped, reaped, sentPrompt }).toEqual({ escaped: false, reaped: true, sentPrompt: false });

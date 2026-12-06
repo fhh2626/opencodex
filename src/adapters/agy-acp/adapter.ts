@@ -392,7 +392,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       emit(sessionFailure("agy_acp_session_conflict", "Cannot continue this ACP session with the current history, account, or pending turn. To start over, explicitly open a new conversation with a new thread ID."));
       return;
     }
-    const promptInput = history?.current ?? input;
+    let promptInput = history?.current ?? input;
     const rotationFrom = rotation ? binding?.id ?? undefined : undefined;
     if (binding?.id) {
       let acquired: boolean;
@@ -427,6 +427,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let resumeConfig: unknown;
     let systemOnSession = false;
     let allowsImage = false;
+    let descriptionAbort: AbortController | undefined;
     let state: AcpConfigOption[] = [];
     let target: AcpSelectValue | undefined;
     const { stdin, stdout, stderr } = child;
@@ -482,6 +483,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         terminal = terminal.code === "agy_acp_history_too_large" ? { ...terminal, retryable: false } : historyRejected();
       }
       settled = true;
+      descriptionAbort?.abort();
       clearTimeout(turnTimer);
       incoming.abortSignal?.removeEventListener("abort", onAbort);
       const reaped = cleanup(workspace, spawnFailed ? undefined : child).catch(error => {
@@ -682,6 +684,26 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       request("session/new", id => sessionNewFrame(id, workspace.dir, systemOnSession ? system : undefined, tools.servers));
     }
 
+    function openInitializedSession(canResume: boolean): void {
+      if (settled) return;
+      if (incoming.abortSignal?.aborted) return onAbort();
+      if (history) {
+        // Validate the last message before sending any of the archive.
+        try {
+          importedPrompt = currentPrompt();
+          if (Buffer.byteLength(JSON.stringify(importedPrompt)) + 1024 > MAX_ACP_LINE_BYTES) throw new UnsupportedAcpMedia("The ACP prompt exceeds the maximum frame size.");
+        } catch (error) {
+          if (error instanceof AcpPromptTooLarge) return finish(invalidRequest("agy_acp_input_too_large", error.message));
+          if (error instanceof UnsupportedAcpMedia) return finish(invalidRequest("unsupported_input_modality", error.message));
+          throw error;
+        }
+      }
+      if (!resumeId) return newSession();
+      if (!canResume) return finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming the stored session."));
+      request("session/resume", id => ({ jsonrpc: "2.0", id, method: "session/resume",
+        params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
+    }
+
     function onReply(kind: Pending, result: unknown, error: { code?: unknown } | undefined): void {
       if (error) {
         if (error.code === ACP_AUTH_REQUIRED) return fail("agy_login_required");
@@ -697,25 +719,32 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
         systemOnSession = !!system && !!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object";
         const resume = caps?.sessionCapabilities?.resume;
-        if (history) {
-          // Check the final user message before reserving a native session or spending history turns.
-          if (!resume || typeof resume !== "object" || Array.isArray(resume)) return finish(historyRejected());
+        const canResume = !!resume && typeof resume === "object" && !Array.isArray(resume);
+        if (history && !canResume) return finish(historyRejected());
+        if (resumeId && !canResume) return openInitializedSession(false);
+        const describe = incoming.describeAgyPromptImages;
+        if (!allowsImage && describe) {
           try {
-            importedPrompt = currentPrompt();
-            if (Buffer.byteLength(JSON.stringify(importedPrompt)) + 1024 > MAX_ACP_LINE_BYTES) throw new UnsupportedAcpMedia("The ACP prompt exceeds the maximum frame size.");
+            const hasImage = promptInput.context.messages.some(message => {
+              if (message.role !== "user" && message.role !== "toolResult") return false;
+              const { content } = message;
+              return Array.isArray(content) && content.some(part => part.type === "image");
+            });
+            if (hasImage) {
+              descriptionAbort = new AbortController();
+              void describe(promptInput, descriptionAbort.signal).then(projected => {
+                if (settled) return;
+                if (!projected) return finish(invalidRequest("unsupported_input_modality", "This ACP session did not advertise image input and no complete image description is available."));
+                promptInput = projected;
+                openInitializedSession(canResume);
+              }).catch(error => finish(undefined, false, { error }));
+              return;
+            }
           } catch (error) {
-            if (error instanceof AcpPromptTooLarge) return finish(invalidRequest("agy_acp_input_too_large", error.message));
-            if (error instanceof UnsupportedAcpMedia) return finish(invalidRequest("unsupported_input_modality", error.message));
-            throw error;
+            return finish(undefined, false, { error });
           }
         }
-        if (!resumeId) return newSession();
-        if (!resume || typeof resume !== "object" || Array.isArray(resume)) {
-          return finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming the stored session."));
-        }
-        request("session/resume", id => ({ jsonrpc: "2.0", id, method: "session/resume",
-          params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
-        return;
+        return openInitializedSession(canResume);
       }
       if (kind === "session/new" || kind === "session/resume") {
         const initialState = parseConfigOptions(r.configOptions ?? (kind === "session/resume" ? resumeConfig : undefined));

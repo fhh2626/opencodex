@@ -362,6 +362,16 @@ describe("vision eligibility core", () => {
 });
 
 
+test("ACP advertising image input does not make it a background vision option", () => {
+  const config = configWithProviders({ "antigravity-acp": {
+    adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp", inputModalities: ["text", "image"],
+  } });
+  const candidate: VisionCandidateModel = { provider: "antigravity-acp", id: "gemini-4-neon" };
+  expect(modelAcceptsImageInput(config, candidate)).toBe(true);
+  expect(visionBackendForCandidate(config, candidate)).toBeUndefined();
+  expect(visionEligibleModelOptions(config, [candidate], ["routed"])).toEqual([]);
+});
+
 test("explicit routed image declarations outrank stale candidate metadata", () => {
   const config = configWithProviders({ custom: {
     adapter: "openai-chat", baseUrl: "https://example.test/v1", noVisionModels: ["ModelA"],

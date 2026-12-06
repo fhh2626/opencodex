@@ -11,6 +11,7 @@ import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import type { OcxConfig } from "../../src/types";
 import { readUsageEntries } from "../../src/usage/log";
+import { resetVisionDescriptionCache } from "../../src/vision";
 import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { fixturePath } from "../helpers/repo-root";
@@ -51,7 +52,7 @@ beforeEach(() => {
   process.env.AGY_FAKE_ARGS_FILE = "must-not-reach-the-child";
   const wrapper = join(testDir, "agy");
   writeFileSync(wrapper, `#!/bin/sh
-AGY_FAKE_INIT_GATE=${shellLiteral(join(testDir, "init-gate"))} AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
+AGY_FAKE_INIT_GATE=${shellLiteral(join(testDir, "init-gate"))} AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} AGY_FAKE_IMAGE_CAPABILITY_FILE=${shellLiteral(join(testDir, "image-capability"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
 `);
   chmodSync(wrapper, 0o755);
   process.env.OPENCODEX_AGY_BIN = wrapper;
@@ -157,6 +158,118 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
       expect(await send(next)).toContain("response.completed");
       expect(readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => method.startsWith("session/")))
         .toEqual(["session/new", "session/set_config_option", "session/prompt", "session/resume", "session/set_config_option", "session/prompt"]);
+    } finally { await server.stop(true); }
+  });
+
+  test("native image turns resume after restart without resending the old image", async () => {
+    const cfg = config();
+    // A provider saved before this change may still carry the old static text-only hint.
+    cfg.providers["antigravity-acp"]!.inputModalities = ["text"];
+    saveConfig({ ...cfg, visionSidecar: { enabled: false } });
+    writeFileSync(join(testDir, "image-capability"), "");
+    let server = startServer(0);
+    try {
+      const sessionId = crypto.randomUUID();
+      const send = async (input: unknown[]) => (await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", session_id: sessionId },
+        body: JSON.stringify({ ...responsesBody, input }),
+      })).text();
+      const first = { role: "user", content: [
+        { type: "input_text", text: "fixture expect native image" },
+        { type: "input_image", image_url: "data:image/png;base64,AQ==" },
+      ] };
+      const tail = [
+        { role: "assistant", content: "fake acp answer for gemini-4-argon" },
+        { role: "user", content: "fixture expect new text only" },
+      ];
+      expect(await send([first])).toContain("response.completed");
+      await server.stop(true);
+      resetVisionDescriptionCache();
+      server = startServer(0);
+      const edited = { ...first, content: [first.content[0]!, { type: "input_image", image_url: "data:image/png;base64,Ag==" }] };
+      expect(await send([edited, ...tail])).toContain("agy_acp_session_conflict");
+      expect(await send([first, ...tail])).toContain("response.completed");
+      expect(readFileSync(methodsFile, "utf8").trim().split("\n")
+        .filter(method => ["session/new", "session/prompt", "session/resume"].includes(method)))
+        .toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"]);
+    } finally { await server.stop(true); }
+  });
+
+  test("image description fallback preserves the original cursor and only describes new images", async () => {
+    const cfg = config();
+    cfg.providers["fixture-vision"] = { adapter: "openai-chat", baseUrl: "https://vision-fixture.invalid/v1",
+      models: ["fixture-image-model"], inputModalities: ["text", "image"] };
+    saveConfig({ ...cfg, visionSidecar: { enabled: true, backend: "routed", model: "fixture-vision/fixture-image-model" } });
+    const realFetch = globalThis.fetch;
+    const described: string[] = [];
+    const mock = spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+      if (new Headers(init?.headers).get("x-opencodex-vision-describe") !== "1") return realFetch(input, init);
+      const body = JSON.parse(String(init?.body));
+      described.push(body.messages[1].content.find((part: { type: string }) => part.type === "image_url").image_url.url);
+      return Response.json({ choices: [{ message: { content: `fixture projected image ${described.length}` } }] });
+    }) as typeof fetch);
+    let server = startServer(0);
+    try {
+      const sessionId = crypto.randomUUID();
+      const send = async (input: unknown[]) => (await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", session_id: sessionId },
+        body: JSON.stringify({ ...responsesBody, input }),
+      })).text();
+      const image = (data: string) => ({ role: "user", content: [
+        { type: "input_text", text: "fixture expect projected image" }, { type: "input_image", image_url: `data:image/png;base64,${data}` },
+      ] });
+      const first = image("AQ==");
+      expect(await send([first])).toContain("response.completed");
+      await server.stop(true);
+      resetVisionDescriptionCache();
+      server = startServer(0);
+      const answer = { role: "assistant", content: "fake acp answer for gemini-4-argon" };
+      expect(await send([first, answer, image("Ag==")])).toContain("response.completed");
+      expect(described).toEqual(["data:image/png;base64,AQ==", "data:image/png;base64,Ag=="]);
+      expect(readFileSync(methodsFile, "utf8").trim().split("\n")
+        .filter(method => ["session/new", "session/prompt", "session/resume"].includes(method)))
+        .toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"]);
+    } finally { mock.mockRestore(); await server.stop(true); resetVisionDescriptionCache(); }
+  });
+
+  test("a CLI that does not advertise image input refuses the prompt instead of omitting the image", async () => {
+    saveConfig({ ...config(), visionSidecar: { enabled: false } });
+    const server = startServer(0);
+    try {
+      const res = await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...responsesBody, input: [{ role: "user", content: [
+          { type: "input_text", text: "read the image" }, { type: "input_image", image_url: "data:image/png;base64,AQ==" },
+        ] }] }),
+      });
+      const text = await res.text();
+      expect(text).toContain("unsupported_input_modality");
+      expect(text).toContain("did not advertise image input");
+      expect(readFileSync(methodsFile, "utf8")).not.toContain("session/prompt");
+    } finally { await server.stop(true); }
+  });
+
+  test("a legacy description-based cursor still accepts the exact earlier text", async () => {
+    saveConfig({ ...config(), visionSidecar: { enabled: false } });
+    const server = startServer(0);
+    try {
+      const sessionId = crypto.randomUUID();
+      const send = async (input: unknown[]) => (await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", session_id: sessionId },
+        body: JSON.stringify({ ...responsesBody, input }),
+      })).text();
+      const caption = "[Image content — described by a vision model because you cannot see images directly:\nFixture fan display]";
+      const historical = (text: string) => ({ role: "user", content: [
+        { type: "input_text", text: "read this" }, { type: "input_text", text },
+      ] });
+      expect(await send([historical(caption)])).toContain("response.completed");
+      resetVisionDescriptionCache();
+      const tail = [{ role: "assistant", content: "fake acp answer for gemini-4-argon" }, { role: "user", content: "continue" }];
+      expect(await send([historical(caption + "."), ...tail])).toContain("agy_acp_session_conflict");
+      expect(await send([historical(caption), ...tail])).toContain("response.completed");
+      expect(readFileSync(methodsFile, "utf8").trim().split("\n")
+        .filter(method => ["session/new", "session/prompt", "session/resume"].includes(method)))
+        .toEqual(["session/new", "session/prompt", "session/resume", "session/prompt"]);
     } finally { await server.stop(true); }
   });
 

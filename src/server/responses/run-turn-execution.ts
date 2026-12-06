@@ -6,7 +6,7 @@ import { mapSpendLedgerStorageError } from "./spend-storage-error";
 import { responsesTimeoutProvider, type ResponsesRequestContext, type ResponsesAdmissionState } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import type { ResponsesTransport } from "./request-transport";
-import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
+import { describeAgyPromptImages, type ResponsesSidecarAuth } from "./request-sidecar-auth";
 import type { ResponsesEffects } from "./response-effects";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import type { ResponsesCompletionPolicy } from "./completion-policy";
@@ -400,8 +400,11 @@ export async function executeResponsesRunTurn(
             // The only way the request budget reaches a transport the adapter owns. Without it
             // a Cursor turn's inner ladder was three physical sends the cap read as one.
             ...(adapterDispatchBudget ? { sendBudget: adapterDispatchBudget } : {}),
-            ...(transportState.runTurnAdapter.name === "agy-acp" && hasAgyHistoryImport(turnParsed)
-              ? { fundAgyHistoryImport: (sends: number) => fundAgyHistoryImport(options.sendBudget, sends) } : {}),
+            ...(transportState.runTurnAdapter.name === "agy-acp" ? {
+              describeAgyPromptImages: (prompt, signal) => describeAgyPromptImages(requestContext, route, requestState, prompt, signal),
+              ...(hasAgyHistoryImport(turnParsed)
+                ? { fundAgyHistoryImport: (sends: number) => fundAgyHistoryImport(options.sendBudget, sends) } : {}),
+            } : {}),
             onPhysicalSend: send => {
               // Capture once at this attempt's send, before later selection or recovery changes it.
               const binding = adapterBindings.get(transportState.runTurnAdapter);

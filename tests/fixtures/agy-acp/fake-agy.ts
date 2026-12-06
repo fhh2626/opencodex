@@ -20,6 +20,8 @@ let config = [{ id: "model", name: "Model", category: "model", type: "select", c
   { value: "low", name: "Low" }, { value: "extra", name: "Extra" },
 ] }];
 const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
+const imageCapabilityFile = process.env.AGY_FAKE_IMAGE_CAPABILITY_FILE;
+const acceptsImages = !!imageCapabilityFile && existsSync(imageCapabilityFile);
 let buffer = "";
 let archived = 0;
 process.stdin.setEncoding("utf8");
@@ -31,7 +33,9 @@ process.stdin.on("data", (chunk: string) => {
     buffer = buffer.slice(index + 1);
     if (process.env.AGY_FAKE_METHODS_FILE) appendFileSync(process.env.AGY_FAKE_METHODS_FILE, `${frame.method}\n`);
     if (frame.method === "initialize") {
-      const reply = () => write({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+      const reply = () => write({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: {
+        sessionCapabilities: { resume: {} }, ...(acceptsImages ? { promptCapabilities: { image: true } } : {}),
+      } } });
       const gate = process.env.AGY_FAKE_INIT_GATE;
       if (gate && existsSync(gate)) {
         const wait = setInterval(() => {
@@ -55,6 +59,14 @@ process.stdin.on("data", (chunk: string) => {
       const update = (sessionUpdate: string, text: string) =>
         write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: frame.params.sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
       const prompt: string = frame.params.prompt[0].text;
+      const images = frame.params.prompt.filter((block: { type: string }) => block.type === "image");
+      if ((prompt.includes("fixture expect native image") && (!acceptsImages || images.length !== 1
+        || images[0].mimeType !== "image/png" || images[0].data !== "AQ=="))
+        || (prompt.includes("fixture expect new text only") && images.length > 0)
+        || (prompt.includes("fixture expect projected image") && (images.length !== 0 || !prompt.includes("fixture projected image")))) {
+        write({ jsonrpc: "2.0", id: frame.id, error: { code: -32602, message: "unexpected fixture image blocks" } });
+        continue;
+      }
       if (prompt.startsWith("OpenCodex is transferring archived conversation data")) {
         archived++;
         if (prompt.includes("fixture ACP exits during history")) process.exit(27);
