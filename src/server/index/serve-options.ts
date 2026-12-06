@@ -118,6 +118,7 @@ import {
 import { managementSessionIssuance } from "../management-auth";
 import { resolveAgyAcpPrincipalSeed } from "../agy-acp-principal";
 import { isAgyOrdinaryWireHeaders } from "../../adapters/agy-acp/first-turn";
+import { AGY_LEGACY_CREATION_HEADER } from "../../adapters/agy-acp/history-import";
 import { resolveAdmissionModelScope, routeAllowedByScope } from "../admission-model-scope";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
 import {
@@ -605,6 +606,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             sessionLaneIdFromRequest(req.headers),
             classifyUsageClient(req.headers), replayPrincipal, replayScope, agyAcpPrincipalSeed,
           ), agyAcpDisallowFirstTurn: !isAgyOrdinaryWireHeaders(req.headers),
+          agyAcpDisallowHistoryImport: req.headers.has(AGY_LEGACY_CREATION_HEADER),
           peerLocal: classifyRequestPeer(ingress, requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local },
         })) return undefined as unknown as Response;
         releaseConnectionReplayScope(replayScope);

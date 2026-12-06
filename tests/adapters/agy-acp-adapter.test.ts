@@ -1,4 +1,5 @@
 import { admitAgyFirstTurn } from "../../src/adapters/agy-acp/first-turn";
+import { agyHistoryChunkPrompt, prepareAgyHistoryImport } from "../../src/adapters/agy-acp/history-import";
 /**
  * Antigravity ACP adapter driven against a scripted fake ACP child (plan 080). No real agy runs.
  */
@@ -179,6 +180,56 @@ afterEach(async () => {
   clearAgyVersionCacheForTests();
   if (sessionHome) await removeTreeWithRetry(sessionHome);
   sessionHome = undefined;
+});
+
+describe("agy ACP history encoding", () => {
+  test("UTF-8 fragments reassemble to every visible message and resolved tool exchange", () => {
+    const original = `start ${"文🙂\n".repeat(42_000)} end`;
+    const request = parsed({ context: { messages: [
+      { role: "user", content: original, timestamp: 1 },
+      { role: "assistant", timestamp: 2, content: [
+        { type: "text", text: "previous answer" },
+        { type: "thinking", thinking: "provider-private reasoning" },
+        { type: "toolCall", id: "call-1", name: "fixture", arguments: { value: "参数" }, thoughtSignature: "provider-private signature" },
+      ] },
+      { role: "toolResult", toolName: "fixture", toolCallId: "call-1", content: "line1\nline2", isError: false, timestamp: 3 },
+      { role: "user", content: "current question", timestamp: 4 },
+    ] } });
+    const history = prepareAgyHistoryImport(request)!;
+    expect(history.chunks.length).toBeGreaterThan(1);
+    for (const [i, part] of history.chunks.entries()) {
+      expect(Buffer.byteLength(part)).toBeLessThanOrEqual(144_000);
+      expect(Buffer.byteLength(agyHistoryChunkPrompt(history, i))).toBeLessThan(MAX_ACP_PROMPT_BYTES);
+    }
+    const archive = history.chunks.join("");
+    expect(archive).not.toContain("provider-private");
+    expect(archive.trimEnd().split("\n").map(x => JSON.parse(x))).toEqual([
+      { role: "user", content: original },
+      { role: "assistant", content: [{ type: "text", text: "previous answer" },
+        { type: "toolCall", id: "call-1", name: "fixture", arguments: { value: "参数" } }] },
+      { role: "toolResult", callId: "call-1", name: "fixture", isError: false, content: "line1\nline2" },
+    ]);
+    expect(history.current.context.messages).toEqual([request.context.messages.at(-1)]);
+  });
+
+  test("rejects old media, incomplete calls and oversize archives instead of cutting them", () => {
+    const assistant = { role: "assistant", content: [{ type: "text", text: "old reply" }], timestamp: 2 } as const;
+    const user = { role: "user", content: "now", timestamp: 3 } as const;
+    const build = (content: OcxParsedRequest["context"]["messages"]) => parsed({ context: { messages: content } });
+    const oldAssistant = { ...assistant, content: [...assistant.content] };
+    expect(() => prepareAgyHistoryImport(build([{ role: "user", timestamp: 1,
+      content: [{ type: "image", imageUrl: "https://fixture.test/image.png" }] }, oldAssistant, user]))).toThrow("complete text history");
+    const unresolved = { ...oldAssistant, content: [{ type: "toolCall" as const, id: "unresolved", name: "fixture", arguments: {} }] };
+    expect(() => prepareAgyHistoryImport(build([unresolved, user]))).toThrow("resolved tool exchanges");
+    expect(() => prepareAgyHistoryImport(build([unresolved, user, { role: "toolResult", toolName: "fixture",
+      toolCallId: "unresolved", content: "too late", isError: false, timestamp: 4 }, user]))).toThrow("resolved tool exchanges");
+    const withFlattenedMedia = build([{ role: "user", timestamp: 1, content: "[file: file_fixture]" }, oldAssistant, user]);
+    expect(() => prepareAgyHistoryImport({ ...withFlattenedMedia, _rawBody: { input: [
+      { role: "user", content: [{ type: "input_file", file_id: "file_fixture" }] }, { role: "assistant", content: "old reply" }, user,
+    ] } })).toThrow("complete text history");
+    expect(() => prepareAgyHistoryImport(build([{ role: "user", timestamp: 1, content: "x".repeat(1_440_001) },
+      oldAssistant, user]))).toThrow("exceeds the ACP import limit");
+  });
 });
 
 describe("agy acp turn", () => {

@@ -16,7 +16,7 @@ Native steering follows [the shared WebSocket contract](../transports/streaming-
 
 Compatibility callers retain the public Responses ingress described by the
 [core module ownership](../transports/responses.md#core-module-ownership). This surface retains its existing behavior.
-Chat Completions and Messages release their owned translator budget on request abort even if no caller consumes the response body, following the [shared byte-accounting lifetime contract](../transports/byte-accounting.md#stream-buffer-accounting).
+Chat Completions and Messages release their owned translator budget on request abort even if no caller consumes the response body, following the [shared byte-accounting lifetime contract](../transports/byte-accounting.md#stream-buffer-accounting). For [Antigravity ACP](../adapters/registry.md), an unbound history import also checks the original Chat or Messages history before starting the CLI. If the bridge would omit a historical attachment or substitute a text placeholder, the import refuses it instead.
 
 Chat and Messages admission previews the [xAI OAuth Fast wire destination](../providers/xai-grok.md#grok-47-fast-lane-oauth)
 using the same policy as final Responses serialization. Native dispatch retains its own destination scope check.

@@ -22,7 +22,7 @@ import { getConfigDir } from "../../config/paths";
 import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import {
   ACP_AUTH_REQUIRED, MAX_ACP_LINE_BYTES, MAX_ACP_TOTAL_BYTES, acpSystemText, acpTerminal, acpUpdateToEvents,
-  acpPromptBlocks, AcpPromptTooLarge, UnsupportedAcpMedia, classifyFrame, initializeFrame, mapAcpUsage, methodNotFoundFrame, permissionCancelledFrame,
+  acpPromptBlocks, AcpPromptTooLarge, UnsupportedAcpMedia, classifyFrame, initializeFrame, mapAcpUsage, methodNotFoundFrame, permissionCancelledFrame, type AcpPromptBlock,
   sessionCancelFrame, sessionNewFrame, sessionPromptFrame, setConfigOptionFrame, type AcpFailureCode, type JsonRpcId,
 } from "./acp";
 import {
@@ -36,6 +36,7 @@ import { agyAcpThreadId, compactedContinuation, continuationInput, newSessionLea
 import { isolatedSummaryInput, MAX_SUMMARY_PROMPT_BYTES, MAX_SUMMARY_TEXT_BYTES, scopedSummaryDigest } from "./compaction";
 import { durableAgyAcpPrincipal, validAgyAcpPrincipalSeed } from "./principal";
 import { takeAgyFirstTurn } from "./first-turn";
+import { AGY_IMPORT_ACK, AgyHistoryImportError, agyHistoryChunkPrompt, prepareAgyHistoryImport, takeAgyHistoryImport, type AgyHistoryImport } from "./history-import";
 import { AcpTurnOutput } from "./output-redaction";
 import { stageClientTools } from "./client-tools";
 import { agyAcpPolicyRefusal } from "./policy";
@@ -77,6 +78,11 @@ function emitVersionFailure(version: Exclude<AgyVersionProbe, { ok: true }>, emi
 
 function invalidRequest(code: string, message: string): ErrorEvent {
   return { type: "error", status: 400, errorType: "invalid_request_error", code, message };
+}
+
+function historyRejected(): ErrorEvent {
+  return { type: "error", status: 502, errorType: "upstream_error", code: "agy_acp_history_import_failed", retryable: false,
+    message: "Antigravity did not confirm a complete history import. No current user prompt was sent, and the partial session will not be retried automatically." };
 }
 
 function summaryContextExceeded(): ErrorEvent {
@@ -203,6 +209,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
       const summary = parsed._agyAcpSummaryTurn ? isolatedSummaryInput(parsed) : undefined;
       const firstTurn = takeAgyFirstTurn(parsed);
+      const historyAdmitted = takeAgyHistoryImport(parsed);
+      let history: AgyHistoryImport | undefined;
       const requested = wireModelId(parsed.modelId);
       if (!/^(?:gemini|claude)[-.]/i.test(requested)) {
         emit(invalidRequest("agy_acp_model_not_gemini", "The Antigravity CLI (ACP) provider serves Gemini and Claude models only."));
@@ -247,8 +255,20 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           emit(sessionFailure("agy_acp_session_store", "The ACP session store is unavailable."));
           return;
         }
-        if (!bound) {
-          emit(sessionFailure("agy_acp_session_unbound", "No saved ACP session exists for this thread. Only a fresh user turn can create one."));
+        if (!bound && historyAdmitted) {
+          try { history = prepareAgyHistoryImport(parsed, historyAdmitted); } catch (error) {
+            if (!(error instanceof AgyHistoryImportError)) throw error;
+            emit(invalidRequest(error.code, error.message));
+            return;
+          }
+          if (history) {
+            const sends = history.chunks.length + 1;
+            incoming.fundAgyHistoryImport?.(sends);
+            if (incoming.sendBudget && incoming.sendBudget.remainingBaseSends(sends) < sends) throw new SendBudgetExhaustedError();
+          }
+        }
+        if (!bound && !history) {
+          emit(sessionFailure("agy_acp_session_unbound", "No saved ACP session exists for this thread. Select the ACP provider explicitly with compatible history, or start a fresh conversation."));
           return;
         }
       }
@@ -309,7 +329,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         }
         const lease = newSessionLease();
         try {
-          await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary });
+          await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history });
         } finally {
           try { if (!summary && key) store.releasePreparation(key, lease); } finally { store.close(); }
         }
@@ -323,9 +343,9 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
   async function driveTurn(turn: {
     version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
     emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
-    store: ReturnType<typeof openAgySessionStore>; key: string; lease: string; firstTurn: boolean; summary?: string;
+    store: ReturnType<typeof openAgySessionStore>; key: string; lease: string; firstTurn: boolean; summary?: string; history?: AgyHistoryImport;
   }): Promise<void> {
-    const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease, firstTurn, summary } = turn;
+    const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease, firstTurn, summary, history } = turn;
     let profile: ReturnType<typeof launchForProfile>;
     let profileScope: string;
     try {
@@ -356,7 +376,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       emit(sessionFailure("agy_acp_session_store", "The stored ACP session could not be read."));
       return;
     }
-    if (!binding && !firstTurn && !summary) {
+    // A simultaneous creation must not receive these archived chunks on its session.
+    if (history && binding) {
+      await cleanup(workspace);
+      emit(sessionFailure("agy_acp_session_conflict", "Another request has already reserved this ACP import."));
+      return;
+    }
+    if (!binding && !firstTurn && !summary && !history) {
       await cleanup(workspace);
       emit(sessionFailure("agy_acp_session_unbound", "No saved ACP session exists for this thread. Only a fresh user turn can create one."));
       return;
@@ -366,7 +392,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       emit(sessionFailure("agy_acp_session_conflict", "Cannot continue this ACP session with the current history, account, or pending turn. To start over, explicitly open a new conversation with a new thread ID."));
       return;
     }
-    const promptInput = input;
+    const promptInput = history?.current ?? input;
     const rotationFrom = rotation ? binding?.id ?? undefined : undefined;
     if (binding?.id) {
       let acquired: boolean;
@@ -390,7 +416,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       return;
     }
 
-    type Pending = "initialize" | "session/new" | "session/resume" | "set_model" | "set_thought" | "prompt";
+    type Pending = "initialize" | "session/new" | "session/resume" | "set_model" | "set_thought" | "history" | "prompt";
     const outstanding = new Map<JsonRpcId, Pending>();
     let nextId = 1;
     let settled = false;
@@ -406,7 +432,16 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     const { stdin, stdout, stderr } = child;
     let modelSetterPending = false;
     let prompting = false;
+    let sendOrdinal = 0;
+    let historyIndex = 0;
+    let historyInFlight = false;
+    let historyAnswer = "";
+    let contextUsage: { used: number; size: number } | undefined;
+    let lastImportUsage = 0;
+    let importedPrompt: AcpPromptBlock[] | undefined;
     let usage: OcxUsage | undefined;
+    let importedUsage: OcxUsage | undefined;
+    let allImportUsageReported = true;
     let pendingTool: ReturnType<typeof tools.capture>;
     let pendingToolSettleScheduled = false;
     const permissionCancelledCalls = new Set<string>();
@@ -441,6 +476,11 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     /** Settle once: reap the child before publishing the terminal event. */
     function finish(terminal: AdapterEvent | undefined, aborted = false, refusal?: { error: unknown }, acknowledgedFailure = false): void {
       if (settled) return;
+      // The archive has changed the native session, but the user prompt has not been dispatched.
+      // A transient-looking transport error here must not request an automatic replay.
+      if (history && sendOrdinal > 0 && sendOrdinal <= history.chunks.length && terminal?.type === "error") {
+        terminal = terminal.code === "agy_acp_history_too_large" ? { ...terminal, retryable: false } : historyRejected();
+      }
       settled = true;
       clearTimeout(turnTimer);
       incoming.abortSignal?.removeEventListener("abort", onAbort);
@@ -562,16 +602,22 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       return false;
     }
 
+    function currentPrompt(): AcpPromptBlock[] {
+      const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemOnSession,
+        resumeId || !systemOnSession ? tools.instruction : undefined, !!resumeId || !!summary || rotation || !!history,
+        summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined);
+      if (!allowsImage && prompt.some(block => block.type === "image")) throw new UnsupportedAcpMedia("This ACP session did not advertise image input.");
+      return prompt;
+    }
+
     function sendPrompt(): void {
-      if (settled) return;
-      if (!checkSelectedModel() || !checkSelectedThinking()) return;
+      if (settled || !checkSelectedModel() || !checkSelectedThinking()) return;
       const refuse = (error: unknown): void => finish(undefined, false, { error });
+      const archive = !!history && historyIndex < history.chunks.length;
       try {
-        const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemOnSession,
-          resumeId || !systemOnSession ? tools.instruction : undefined, !!resumeId || !!summary || rotation,
-          summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined);
-        if (!allowsImage && prompt.some(block => block.type === "image")) {
-          return finish(invalidRequest("unsupported_input_modality", "This ACP session did not advertise image input."));
+        const prompt = archive ? agyHistoryChunkPrompt(history!, historyIndex) : importedPrompt ?? currentPrompt();
+        if (history && !archive && (!contextUsage || contextUsage.used + Buffer.byteLength(JSON.stringify(prompt)) + 8192 >= contextUsage.size * 0.8)) {
+          return finish(invalidRequest("agy_acp_history_too_large", "The imported history leaves too little active context for the current prompt. The current prompt was not sent."));
         }
         const promptId = nextId++;
         const promptLine = `${JSON.stringify(sessionPromptFrame(promptId, sessionId!, prompt))}\n`;
@@ -592,16 +638,19 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             incoming.beforePhysicalSend?.();
             if (permit && !permit.use()) return refuse(new SendBudgetExhaustedError());
             try {
-              if (!summary && !rotation && !store.beginPrompt(key, lease)) {
+              if (sendOrdinal === 0 && !summary && !rotation && !store.beginPrompt(key, lease)) {
                 return finish(sessionFailure("agy_acp_session_conflict", "Another request changed the ACP session before this turn was sent."));
               }
             } catch {
               return finish(sessionFailure("agy_acp_session_store", "The ACP session could not be marked active. No prompt was sent."));
             }
             prompting = true;
-            incoming.onPhysicalSend?.({ ordinal: 1 });
-            outstanding.set(promptId, "prompt");
+            historyInFlight = archive;
+            if (archive) { historyAnswer = ""; contextUsage = undefined; }
+            incoming.onPhysicalSend?.({ ordinal: ++sendOrdinal });
+            outstanding.set(promptId, archive ? "history" : "prompt");
             stdin.write(promptLine);
+            if (archive) emit({ type: "heartbeat", replayUnsafe: true });
           } catch (error) {
             refuse(error);
           }
@@ -617,7 +666,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
     function newSession(): void {
       if (incoming.abortSignal?.aborted) return onAbort();
-      if (!firstTurn && !summary && !rotation) return finish(sessionFailure("agy_acp_session_unbound", "Only a fresh user turn or a verified summary can create an ACP session."));
+      if (!firstTurn && !summary && !rotation && !history) return finish(sessionFailure("agy_acp_session_unbound", "Only a fresh user turn or a verified summary can create an ACP session."));
       try {
         const reserved = summary
           ? store.reserveSummary(scopedSummaryDigest(store.principalSecret, summaryScope, "input", summary))
@@ -648,6 +697,18 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
         systemOnSession = !!system && !!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object";
         const resume = caps?.sessionCapabilities?.resume;
+        if (history) {
+          // Check the final user message before reserving a native session or spending history turns.
+          if (!resume || typeof resume !== "object" || Array.isArray(resume)) return finish(historyRejected());
+          try {
+            importedPrompt = currentPrompt();
+            if (Buffer.byteLength(JSON.stringify(importedPrompt)) + 1024 > MAX_ACP_LINE_BYTES) throw new UnsupportedAcpMedia("The ACP prompt exceeds the maximum frame size.");
+          } catch (error) {
+            if (error instanceof AcpPromptTooLarge) return finish(invalidRequest("agy_acp_input_too_large", error.message));
+            if (error instanceof UnsupportedAcpMedia) return finish(invalidRequest("unsupported_input_modality", error.message));
+            throw error;
+          }
+        }
         if (!resumeId) return newSession();
         if (!resume || typeof resume !== "object" || Array.isArray(resume)) {
           return finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming the stored session."));
@@ -701,8 +762,26 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         if (!adoptState(r.configOptions)) return;
         return sendPrompt();
       }
+      if (kind === "history") {
+        if (r.stopReason !== "end_turn" || historyAnswer.trim() !== AGY_IMPORT_ACK || !contextUsage
+          || contextUsage.used <= lastImportUsage || contextUsage.used >= contextUsage.size * 0.8) return finish(historyRejected());
+        lastImportUsage = contextUsage.used;
+        const measured = mapAcpUsage(r.usage);
+        if (!measured) allImportUsageReported = false;
+        else importedUsage = { inputTokens: (importedUsage?.inputTokens ?? 0) + measured.inputTokens,
+          outputTokens: (importedUsage?.outputTokens ?? 0) + measured.outputTokens };
+        historyIndex++;
+        historyInFlight = false;
+        prompting = false;
+        emit({ type: "heartbeat" });
+        sendPrompt();
+        return;
+      }
       // prompt
       usage = mapAcpUsage(r.usage) ?? usage;
+      if (history && usage && importedUsage && allImportUsageReported) {
+        usage = { inputTokens: usage.inputTokens + importedUsage.inputTokens, outputTokens: usage.outputTokens + importedUsage.outputTokens };
+      }
       const terminal = acpTerminal(r.stopReason, incoming.abortSignal?.aborted === true);
       if (terminal.kind === "aborted") return finish(undefined, true);
       if (terminal.kind === "error") {
@@ -775,6 +854,10 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       if (frame.kind === "request") {
         const params = frame.params as { sessionId?: unknown; toolCall?: unknown } | undefined;
         send(frame.method === "session/request_permission" ? permissionCancelledFrame(frame.id) : methodNotFoundFrame(frame.id));
+        if (historyInFlight) {
+          if (sessionId) send(sessionCancelFrame(sessionId));
+          return finish(historyRejected());
+        }
         if (frame.method === "session/request_permission" && sessionId && params?.sessionId === sessionId) {
           captureClientCall(params.toolCall, true);
         }
@@ -803,7 +886,30 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         return;
       }
       if (!prompting) return;
-      if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")
+      const kind = update.sessionUpdate;
+      if (historyInFlight) {
+        if (kind === "tool_call" || kind === "tool_call_update" || kind === "session_compaction"
+          || (kind === "session_notice" && /compact|checkpoint/i.test(JSON.stringify(update)))) {
+          if (sessionId) send(sessionCancelFrame(sessionId));
+          return finish(historyRejected());
+        }
+        if (kind === "usage_update" && typeof update.used === "number" && typeof update.size === "number"
+          && Number.isSafeInteger(update.used) && Number.isSafeInteger(update.size) && update.used > 0 && update.size > update.used) {
+          contextUsage = { used: update.used, size: update.size };
+        }
+        for (const event of acpUpdateToEvents(update)) {
+          if (event.type === "text_delta") {
+            historyAnswer += event.text;
+            if (historyAnswer.length > 256) {
+              if (sessionId) send(sessionCancelFrame(sessionId));
+              return finish(historyRejected());
+            }
+          }
+        }
+        emit({ type: "heartbeat" });
+        return;
+      }
+      if ((kind === "tool_call" || kind === "tool_call_update")
         && captureClientCall(update)) return;
       for (const event of acpUpdateToEvents(update)) {
         if (event.type !== "text_delta" && event.type !== "thinking_delta") {

@@ -5,6 +5,7 @@
  */
 import { admitAgyFirstTurn, isAgyFirstTurnBody, isAgyOrdinaryProvenance, isAgyOrdinaryWireTurn } from "../../adapters/agy-acp/first-turn";
 import { agyAcpPolicyRefusal } from "../../adapters/agy-acp/policy";
+import { admitAgyHistoryImport, AGY_ACP_IMPORT_ENV, AGY_LEGACY_CREATION_HEADER } from "../../adapters/agy-acp/history-import";
 import type { RouteResult } from "../../router";
 import type { OcxConfig, OcxParsedRequest } from "../../types";
 import { resolveAgyAcpPrincipalSeed } from "../agy-acp-principal";
@@ -83,10 +84,14 @@ export function captureAgyAcpIngress(options: HandleResponsesOptions, req: Reque
       if (compactedTurn) parsed._agyAcpCompactedTurn = true;
       if (summaryTurn) parsed._agyAcpSummaryTurn = true;
     },
-    admit(parsed: OcxParsedRequest, route: Pick<RouteResult, "combo" | "provider">, subagentFallback: boolean, memoryModel: boolean): void {
-      if (freshInput && !route.combo && !subagentFallback && !memoryModel
-        && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride && !options.shadowCallIntercepted
-        && route.provider.adapter === "agy-acp") admitAgyFirstTurn(parsed);
+    admit(parsed: OcxParsedRequest, route: Pick<RouteResult, "combo" | "provider" | "routeKind">, subagentFallback: boolean, memoryModel: boolean): void {
+      if (route.combo || subagentFallback || memoryModel || route.provider.adapter !== "agy-acp"
+        || options.compactionRoutingOverride || options.mainHardLockFallbackOverride || options.shadowCallIntercepted) return;
+      if (freshInput) admitAgyFirstTurn(parsed);
+      else if (ordinaryIngress && !options.compactionRecoveryKind && process.env[AGY_ACP_IMPORT_ENV] !== "0"
+        && !options.agyAcpDisallowHistoryImport && !req.headers.has(AGY_LEGACY_CREATION_HEADER)
+        && (route.routeKind === "explicit-provider" || route.routeKind === "explicit-account")
+        && isAgyOrdinaryWireTurn(body, req.headers)) admitAgyHistoryImport(parsed, options.agyAcpHistorySourceCompatible);
     },
   };
 }

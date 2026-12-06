@@ -184,6 +184,10 @@ export interface HandleResponsesOptions {
   agyAcpPrincipalSeed?: string | null;
   /** Ingress saw a retry or other non-ordinary provenance before translating the request. */
   agyAcpDisallowFirstTurn?: boolean;
+  /** The original bridge or upgrade request carried the legacy ACP creation header. */
+  agyAcpDisallowHistoryImport?: boolean;
+  /** Inspect the original bridge input lazily, only for a candidate unbound ACP import. */
+  agyAcpHistorySourceCompatible?: () => boolean;
   /**
    * Internal connection-owned replay scope minted by the /v1/responses WebSocket upgrade for an
    * unidentified loopback caller (src/responses/state/connection-scope.ts). Memory-only, bound to

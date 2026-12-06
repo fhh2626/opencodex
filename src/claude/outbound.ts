@@ -919,13 +919,14 @@ export function responsesSseToAnthropicSse(
             // overloaded_error by design.
             // The undeclared-tool refusal is deterministic and proxy-owned, not an upstream
             // condition: keep its api_error type and code instead of a retryable overload.
-            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE;
+            const local = hasProxyErrorMessage(opts.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code });
+            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || (local && response.retryable === false);
             fail(
               status,
               message,
               !deterministic,
               deterministic ? code : isContextOverflowError(error, message) ? "context_length_exceeded" : undefined,
-              hasProxyErrorMessage(opts.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code }),
+              local,
               undefined, { status, message, type: typeof error.type === "string" ? error.type : undefined, code },
             );
             break;

@@ -4,6 +4,7 @@ import { GENERIC_OAUTH_MAX_ACCOUNTS_PER_REQUEST } from "../../oauth/generic-acco
 import type { RequestLogContext } from "../request-log";
 import { attachRequestSpendTracker } from "../responses/request-spend";
 import type { SpendAdmissionPolicy } from "../../lib/spend-reservation-ledger";
+import { MAX_AGY_HISTORY_IMPORT_SENDS } from "../../adapters/agy-acp/history-import";
 
 // Only ingress owns an expandable policy. Exact caller budgets and combo-derived scopes
 // never enter this map, even when their policy happens to equal the default profile.
@@ -44,6 +45,10 @@ export function fundChatGptRetryAttempts(budget: TransientSendBudget | undefined
   if (Number.isInteger(attempts) && attempts > TRANSIENT_RETRY_MAX_ATTEMPTS && attempts <= 10) {
     expandIngressSendBudget(budget, attempts);
   }
+}
+
+export function fundAgyHistoryImport(budget: TransientSendBudget | undefined, sends: number): void {
+  if (Number.isSafeInteger(sends) && sends >= 2 && sends <= MAX_AGY_HISTORY_IMPORT_SENDS) expandIngressSendBudget(budget, sends);
 }
 
 function expandIngressSendBudget(budget: TransientSendBudget | undefined, sends: number): void {

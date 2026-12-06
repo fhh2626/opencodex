@@ -41,6 +41,8 @@ export interface IncomingMeta {
    * Native sockets require explicit socket-route authority; HTTP transparency is insufficient.
    */
   providerFetch?: typeof globalThis.fetch;
+  /** Ingress-owned allowance for the acknowledged, bounded ACP import sequence. */
+  fundAgyHistoryImport?: (sends: number) => void;
   /** Synchronous selection fence for adapter-owned sends; call after async setup, before dispatch. */
   beforePhysicalSend?: () => void;
   /** Recheck credential authority without recording a physical dispatch. */

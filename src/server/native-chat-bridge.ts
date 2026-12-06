@@ -7,6 +7,7 @@
  */
 import { isUnattendedAgyAcpHttpTurn } from "../adapters/agy-acp/policy";
 import { isAgyOrdinaryProvenance } from "../adapters/agy-acp/first-turn";
+import { AGY_LEGACY_CREATION_HEADER } from "../adapters/agy-acp/history-import";
 import { parseRetryAfterMs } from "../combos";
 import type { AdmissionLease } from "../lib/admission";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
@@ -45,6 +46,7 @@ export function handleNativeChat(
     replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, ids.admission) },
     agyAcpPrincipalSeed: resolveAgyAcpPrincipalSeed(req, config, ids.admission),
     agyAcpDisallowFirstTurn: !isAgyOrdinaryProvenance(originalBody, req.headers),
+    agyAcpDisallowHistoryImport: req.headers.has(AGY_LEGACY_CREATION_HEADER),
   });
 }
 

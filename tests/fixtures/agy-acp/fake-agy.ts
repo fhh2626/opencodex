@@ -21,6 +21,7 @@ let config = [{ id: "model", name: "Model", category: "model", type: "select", c
 ] }];
 const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
 let buffer = "";
+let archived = 0;
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk: string) => {
   buffer += chunk;
@@ -54,6 +55,16 @@ process.stdin.on("data", (chunk: string) => {
       const update = (sessionUpdate: string, text: string) =>
         write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: frame.params.sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
       const prompt: string = frame.params.prompt[0].text;
+      if (prompt.startsWith("OpenCodex is transferring archived conversation data")) {
+        archived++;
+        if (prompt.includes("fixture ACP exits during history")) process.exit(27);
+        if (prompt.includes("fixture bad history acknowledgement")) update("agent_message_chunk", "do not relay this history reply");
+        else update("agent_message_chunk", "OCX_HISTORY_RECEIVED");
+        write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: frame.params.sessionId,
+          update: { sessionUpdate: "usage_update", used: 10_000 * archived, size: 1_048_576 } } });
+        write({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 25 } } });
+        continue;
+      }
       const summary = prompt.match(/fixture summary source ([12])/);
       if (summary && prompt.includes("You are a context summarization assistant.")) {
         update("agent_message_chunk", `fixture summary ${summary[1]} for ${config[0]!.currentValue}`);

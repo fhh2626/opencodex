@@ -92,6 +92,15 @@ function recordedLaunches(): string[][] {
   return readFileSync(argsFile, "utf8").trim().split("\n").map(line => JSON.parse(line).args);
 }
 
+function withHistoryImportSetting(setting: "0" | undefined, run: () => Promise<void> | void): Promise<void> {
+  const key = "OPENCODEX_AGY_IMPORT_HISTORY";
+  const previous = process.env[key];
+  if (setting === undefined) delete process.env[key]; else process.env[key] = setting;
+  return Promise.resolve().then(run).finally(() => {
+    if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
+  });
+}
+
 const WEBSOCKET_FRAME_TIMEOUT_MS = 15_000;
 const WEBSOCKET_TEST_TIMEOUT_MS = 20_000;
 const terminalFrameTypes = ["response.completed", "response.failed", "error"];
@@ -150,6 +159,175 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
         .toEqual(["session/new", "session/set_config_option", "session/prompt", "session/resume", "session/set_config_option", "session/prompt"]);
     } finally { await server.stop(true); }
   });
+
+  test("default history import uses more than the ordinary send budget, hides ACKs and resumes", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const sessionId = crypto.randomUUID();
+      const send = async (input: unknown[]) => (await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", session_id: sessionId },
+        body: JSON.stringify({ ...responsesBody, input }),
+      })).text();
+      const input = [
+        { role: "user", content: [{ type: "input_text", text: "档案".repeat(226_000) }] },
+        { role: "assistant", content: [{ type: "output_text", text: "previous reply" }] },
+        ...responsesBody.input,
+      ];
+      const result = await send(input);
+      expect(result).toContain("response.completed");
+      expect(result).toContain("fake acp answer for gemini-4-argon");
+      expect(result).not.toContain("OCX_HISTORY_RECEIVED");
+      const followUp = await send([...input, { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] },
+        { role: "user", content: [{ type: "input_text", text: "follow-up" }] }]);
+      expect(followUp).toContain("response.completed");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => method === "session/new" || method === "session/resume")).toEqual(["session/new", "session/resume"]);
+      expect(methods.filter(method => method === "session/prompt")).toHaveLength(12);
+    } finally { await server.stop(true); }
+  }), 20_000);
+
+  test("legacy creation header vetoes history import on translated HTTP and WebSocket requests", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig({ ...config(), websockets: true });
+    const server = startServer(0);
+    try {
+      const messages = [{ role: "user", content: "old question" }, { role: "assistant", content: "old answer" },
+        { role: "user", content: "new question" }];
+      const headers = { "content-type": "application/json", "thread-id": "agy-legacy-header", "x-opencodex-agy-new-session": "true" };
+      for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+        const result = await fetch(new URL(path, server.url), {
+          method: "POST", headers, body: JSON.stringify({ model, messages, ...(path === "/v1/messages" ? { max_tokens: 256 } : {}) }),
+        });
+        expect(result.status).toBeGreaterThanOrEqual(400);
+        await result.text();
+        expect(recordedLaunches()).toEqual([]);
+      }
+      const ws = await responsesWebSocketTurn(server.url, { ...responsesBody, type: "response.create", input: messages }, headers);
+      expect(ws.text).toContain("agy_acp_session_unbound");
+      expect(recordedLaunches()).toEqual([]);
+    } finally { await server.stop(true); }
+  }), WEBSOCKET_TEST_TIMEOUT_MS);
+
+  test("default history import accepts Chat Completions without special client metadata", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const response = await fetch(new URL("/v1/chat/completions", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "thread-id": crypto.randomUUID() },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "old question" },
+          { role: "assistant", content: "old answer" }, { role: "user", content: "new question" }] }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("fake acp answer for gemini-4-argon");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => method === "session/new" || method === "session/prompt")).toEqual(["session/new", "session/prompt", "session/prompt"]);
+    } finally { await server.stop(true); }
+  }));
+
+  test("default history import accepts a Messages client with a stable thread ID", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const send = async (messages: unknown[]) => fetch(new URL("/v1/messages", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "thread-id": "agy-messages-import" },
+        body: JSON.stringify({ model, max_tokens: 256, messages }),
+      });
+      const messages = [{ role: "user", content: "old question" }, { role: "assistant", content: "old answer" },
+        { role: "user", content: "new question" }];
+      const response = await send(messages);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("fake acp answer for gemini-4-argon");
+      const next = await send([...messages, { role: "assistant", content: "fake acp answer for gemini-4-argon" },
+        { role: "user", content: "follow up" }]);
+      expect(next.status).toBe(200);
+      expect(await next.text()).toContain("fake acp answer for gemini-4-argon");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => ["session/new", "session/prompt", "session/resume"].includes(method)))
+        .toEqual(["session/new", "session/prompt", "session/prompt", "session/resume", "session/prompt"]);
+    } finally { await server.stop(true); }
+  }));
+
+  test("history import refuses old file references before running the CLI, even after bridge normalization", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const responses = await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "thread-id": "agy-old-file-response" },
+        body: JSON.stringify({ ...responsesBody, input: [
+          { role: "user", content: [{ type: "input_text", text: "old question" }, { type: "input_file", file_id: "file_fixture" }] },
+          { role: "assistant", content: "old answer" }, ...responsesBody.input,
+        ] }),
+      });
+      expect(await responses.text()).toContain("unsupported_input_modality");
+      const messages = await fetch(new URL("/v1/messages", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "thread-id": "agy-old-document-messages" },
+        body: JSON.stringify({ model, max_tokens: 256, messages: [
+          { role: "user", content: [{ type: "text", text: "old question" }, { type: "document", source: { type: "url", url: "https://example.invalid/document.pdf" } }] },
+          { role: "assistant", content: "old answer" }, { role: "user", content: "new question" },
+        ] }),
+      });
+      expect(await messages.text()).toContain("This ACP import requires complete text history");
+      expect(recordedLaunches()).toEqual([]);
+    } finally { await server.stop(true); }
+  }));
+
+  test("the operator can disable default history import", () => withHistoryImportSetting("0", async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const response = await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "thread-id": crypto.randomUUID() },
+        body: JSON.stringify({ ...responsesBody, input: [{ role: "user", content: "old question" },
+          { role: "assistant", content: "old answer" }, ...responsesBody.input] }),
+      });
+      expect(await response.text()).toContain("agy_acp_session_unbound");
+      expect(recordedLaunches()).toEqual([]);
+    } finally { await server.stop(true); }
+  }));
+
+  test("history import stops on bad ACK and the same thread cannot create a second session", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const sessionId = crypto.randomUUID();
+      const input = [{ role: "user", content: "fixture bad history acknowledgement" }, { role: "assistant", content: "previous reply" }, ...responsesBody.input];
+      const send = async (headers: Record<string, string> = {}) => (await fetch(new URL("/v1/responses", server.url), {
+        method: "POST", headers: { "content-type": "application/json", session_id: sessionId, ...headers },
+        body: JSON.stringify({ ...responsesBody, input }),
+      })).text();
+      expect(await send({ "x-stainless-retry-count": "1" })).toContain("agy_acp_session_unbound");
+      expect(recordedLaunches()).toEqual([]);
+      const result = await send();
+      expect(result).toContain("agy_acp_history_import_failed");
+      expect(result).not.toContain("do not relay this history reply");
+      expect(await send()).toContain("agy_acp_session_conflict");
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => method === "session/new" || method === "session/prompt")).toEqual(["session/new", "session/prompt"]);
+    } finally { await server.stop(true); }
+  }));
+
+  test("an interrupted Messages import reports a terminal error and cannot resend any part", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      const send = async () => fetch(new URL("/v1/messages", server.url), {
+        method: "POST", headers: { "content-type": "application/json", "thread-id": "agy-interrupted-messages" },
+        body: JSON.stringify({ model, max_tokens: 256, messages: [
+          { role: "user", content: "fixture ACP exits during history" }, { role: "assistant", content: "old answer" },
+          { role: "user", content: "current question must not be sent" },
+        ] }),
+      });
+      const response = await send();
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({ error: { type: "api_error", message: expect.stringContaining("partial session will not be retried") } });
+      const retry = await send();
+      expect(retry.status).toBe(400); // Messages maps the Responses invalid-request terminal to 400.
+      await retry.text();
+      const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
+      expect(methods.filter(method => ["session/new", "session/prompt", "session/resume"].includes(method)))
+        .toEqual(["session/new", "session/prompt"]);
+    } finally { await server.stop(true); }
+  }));
 
   test("no session/new for malformed summaries, replay, background, or orphan tool output, even with the old header", async () => {
     saveConfig({ ...config(), apiKeys: [] });
@@ -371,14 +549,23 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
       const result = await responsesWebSocketTurn(server.url, first, {
         "thread-id": thread, "x-opencodex-agy-new-session": "true",
       }, [next], async () => {
-        expect(await send(next, newHeaders)).toContain("agy_acp_session_unbound");
+        expect(await send(next, { ...newHeaders, "x-stainless-retry-count": "1" })).toContain("agy_acp_session_unbound");
         expired = true;
       });
       expect(result.terminal.type).toBe("response.failed");
       expect(result.text).toContain("agy_acp_session_identity_required");
-      expect(await send(next, newHeaders)).toContain("agy_acp_session_unbound");
-      expect(readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => method === "session/new" || method === "session/resume"))
-        .toEqual(["session/new", "session/new"]);
+      expect(await send(next, { ...newHeaders, "x-stainless-retry-count": "1" })).toContain("agy_acp_session_unbound");
+      const sessionMethods = () => readFileSync(methodsFile, "utf8").trim().split("\n")
+        .filter(method => method === "session/new" || method === "session/resume");
+      expect(sessionMethods()).toEqual(["session/new", "session/new"]);
+      // The new principal may import a transcript it supplies, but must not resume either old binding.
+      expect(await send(next, newHeaders)).toContain("response.completed");
+      expect(sessionMethods()).toEqual(["session/new", "session/new", "session/new"]);
+      expect(await send({ ...next, input: [...next.input,
+        { role: "assistant", content: [{ type: "output_text", text: "fake acp answer for gemini-4-argon" }] },
+        { role: "user", content: [{ type: "input_text", text: "after rotation" }] },
+      ] }, newHeaders)).toContain("response.completed");
+      expect(sessionMethods()).toEqual(["session/new", "session/new", "session/new", "session/resume"]);
     } finally {
       clock.mockRestore();
       await server.stop(true);

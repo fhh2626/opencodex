@@ -94,6 +94,7 @@ import {
 import { resolveContextPrincipal, type DataPlaneAdmission } from "./auth-cors";
 import { resolveAgyAcpPrincipalSeed } from "./agy-acp-principal";
 import { isAgyOrdinaryProvenance } from "../adapters/agy-acp/first-turn";
+import { agyBridgeHistoryIsCompatible, AGY_LEGACY_CREATION_HEADER } from "../adapters/agy-acp/history-import";
 import { tryClaimNativeMainProfileForTurn } from "../codex/native-main-admission";
 import {
   createTranslatorBudget,
@@ -185,6 +186,7 @@ interface ChatCompletionsRequestOptions {
   replayPrincipal?: { clientPrincipalId: string | undefined };
   agyAcpPrincipalSeed?: string;
   agyAcpDisallowFirstTurn?: boolean;
+  agyAcpDisallowHistoryImport?: boolean;
 }
 
 export async function handleChatCompletions(
@@ -650,6 +652,8 @@ async function handleChatCompletionsWithBudget(
     replayPrincipal: logIds?.replayPrincipal ?? { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
     ...(agyAcpPrincipalSeed ? { agyAcpPrincipalSeed } : {}),
     agyAcpDisallowFirstTurn: logIds?.agyAcpDisallowFirstTurn || !isAgyOrdinaryProvenance(chatBody, req.headers),
+    agyAcpDisallowHistoryImport: logIds?.agyAcpDisallowHistoryImport || req.headers.has(AGY_LEGACY_CREATION_HEADER),
+    agyAcpHistorySourceCompatible: () => agyBridgeHistoryIsCompatible(chatBody, "chat"),
     abortSignal: req.signal,
     // Body is Responses-shaped by now, but the client spoke Chat Completions.
     inboundWire: "chat",

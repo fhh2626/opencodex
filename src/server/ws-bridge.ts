@@ -51,6 +51,7 @@ export interface WsData {
   /** Memory-only ACP ownership seed captured at the handshake; revalidated each turn. */
   agyAcpPrincipalSeed?: string;
   agyAcpDisallowFirstTurn?: boolean;
+  agyAcpDisallowHistoryImport?: boolean;
   /**
    * Server-minted connection replay scope for an unidentified loopback socket
    * (src/responses/state/connection-scope.ts): opaque, memory-only, bound to the

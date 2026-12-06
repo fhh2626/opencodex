@@ -395,6 +395,7 @@ export function createWebsocketHandler(
               ...(replayScope ? { replayScope } : {}),
               agyAcpPrincipalSeed,
               agyAcpDisallowFirstTurn: ws.data.agyAcpDisallowFirstTurn,
+              agyAcpDisallowHistoryImport: ws.data.agyAcpDisallowHistoryImport,
               forceEmptyResponseId: true,
               inboundTransport: "websocket",
               nativeControl,

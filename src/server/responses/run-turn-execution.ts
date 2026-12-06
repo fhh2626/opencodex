@@ -1,4 +1,6 @@
-import { expandInferenceSearchSendBudget } from "../inference/context";
+import { expandInferenceSearchSendBudget, fundAgyHistoryImport } from "../inference/context";
+import { hasAgyHistoryImport, isAgyHistoryImportErrorCode } from "../../adapters/agy-acp/history-import";
+import { rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { formatClientRetryAfter } from "../../lib/client-retry-after";
 import { mapSpendLedgerStorageError } from "./spend-storage-error";
 import { responsesTimeoutProvider, type ResponsesRequestContext, type ResponsesAdmissionState } from "./core-options";
@@ -312,7 +314,13 @@ export async function executeResponsesRunTurn(
       let pacingSlot = preacquiredSlot;
       let sentKeyBinding: KeyBinding | undefined;
       const emit = (event: AdapterEvent) => {
-        if (event.type === "error" && sentKeyBinding) failedKeyBindings.set(event, sentKeyBinding);
+        if (event.type === "error") {
+          if (sentKeyBinding) failedKeyBindings.set(event, sentKeyBinding);
+          // These messages are authored by the ACP adapter, not by the CLI or request payload.
+          if (transportState.runTurnAdapter.name === "agy-acp" && event.status && isAgyHistoryImportErrorCode(event.code)) {
+            rememberProxyErrorMessage(logCtx, event.message, { status: event.status, type: event.errorType, code: event.code });
+          }
+        }
         options.onCompactionRecoveryAdapterEvent?.(event);
         targetQueue.push(event);
       };
@@ -392,6 +400,8 @@ export async function executeResponsesRunTurn(
             // The only way the request budget reaches a transport the adapter owns. Without it
             // a Cursor turn's inner ladder was three physical sends the cap read as one.
             ...(adapterDispatchBudget ? { sendBudget: adapterDispatchBudget } : {}),
+            ...(transportState.runTurnAdapter.name === "agy-acp" && hasAgyHistoryImport(turnParsed)
+              ? { fundAgyHistoryImport: (sends: number) => fundAgyHistoryImport(options.sendBudget, sends) } : {}),
             onPhysicalSend: send => {
               // Capture once at this attempt's send, before later selection or recovery changes it.
               const binding = adapterBindings.get(transportState.runTurnAdapter);

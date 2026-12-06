@@ -127,6 +127,7 @@ import {
 import type { AdmissionLease } from "../lib/admission";
 import { resolveAgyAcpPrincipalSeed } from "./agy-acp-principal";
 import { isAgyOrdinaryProvenance } from "../adapters/agy-acp/first-turn";
+import { agyBridgeHistoryIsCompatible, AGY_LEGACY_CREATION_HEADER } from "../adapters/agy-acp/history-import";
 import { tryClaimNativeMainProfileForTurn } from "../codex/native-main-admission";
 import { CODEX_MAIN_PROFILE_MAINTENANCE_MESSAGE } from "../codex/auth-context";
 import {
@@ -1346,6 +1347,8 @@ async function handleClaudeMessagesWithBudget(
     replayPrincipal: { clientPrincipalId: resolveContextPrincipal(req, config, logIds?.admission) },
     ...(agyAcpPrincipalSeed ? { agyAcpPrincipalSeed } : {}),
     agyAcpDisallowFirstTurn: !isAgyOrdinaryProvenance(anthropicBody, req.headers),
+    agyAcpDisallowHistoryImport: req.headers.has(AGY_LEGACY_CREATION_HEADER),
+    agyAcpHistorySourceCompatible: () => agyBridgeHistoryIsCompatible(anthropicBody, "anthropic"),
     ...(logIds?.turnAdmissionLease ? { turnAdmissionLease: logIds.turnAdmissionLease } : {}),
     abortSignal: req.signal,
     promptCacheKeyIsSharedCohort: cacheKeySource === "system",
