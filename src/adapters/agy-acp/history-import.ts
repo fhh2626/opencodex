@@ -1,6 +1,6 @@
 import type { OcxMessage, OcxParsedRequest } from "../../types";
 import { acpInlineImage, MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES, UnsupportedAcpMedia, type AcpImageBlock, type AcpPromptBlock } from "./acp";
-import { PI_SUMMARY_INSTRUCTION, PI_SUMMARY_MESSAGE } from "./compaction";
+import { PI_SUMMARY_INSTRUCTION, PI_SUMMARY_MESSAGE, plainMessageText, projectedSummary } from "./compaction";
 
 export const AGY_ACP_IMPORT_ENV = "OPENCODEX_AGY_IMPORT_HISTORY";
 export const AGY_LEGACY_CREATION_HEADER = "x-opencodex-agy-new-session";
@@ -131,8 +131,15 @@ function splitArchive(bytes: Buffer, images: readonly ImageAtOffset[]): AcpPromp
 export function prepareAgyHistoryImport(parsed: OcxParsedRequest, sourceCompatible?: () => boolean): AgyHistoryImport | undefined {
   const messages = parsed.context.messages;
   const current = messages.at(-1);
-  if (current?.role !== "user" || !messages.some(message => message.role === "assistant")
-    || parsed.previousResponseId || parsed._cursorConversationId || parsed._cursorIsolateConversation || parsed._compactionRequest) return;
+  if (current?.role !== "user" || parsed.previousResponseId || parsed._cursorConversationId
+    || parsed._cursorIsolateConversation || parsed._compactionRequest) return;
+  const history = messages.slice(0, -1);
+  const first = history.find(message => message.role !== "developer");
+  // An unbound import may carry Pi's own checkpoint as archived user text. It
+  // is not an OpenCodex receipt and never authorizes replacing a bound session.
+  const checkpoint = first?.role === "user" && projectedSummary(plainMessageText(first) ?? "")?.trim() ? first : undefined;
+  if (!history.some(message => message.role === "assistant") && !checkpoint) return;
+  if (checkpoint && plainMessageText(current)?.trimStart().startsWith(PI_SUMMARY_MESSAGE)) throw unsupported();
   const raw = parsed._rawBody as { input?: unknown } | undefined;
   // Check the source and the retained image sequence: decoders can replace or omit blocks.
   const wireImageUrls: string[] = [];
@@ -168,7 +175,7 @@ export function prepareAgyHistoryImport(parsed: OcxParsedRequest, sourceCompatib
     }
     append("]}\n");
   };
-  for (const message of messages.slice(0, -1)) {
+  for (const message of history) {
     if (message.role === "assistant") {
       const content = message.content.flatMap(part => {
         if (part.type === "thinking") return [];
@@ -188,7 +195,7 @@ export function prepareAgyHistoryImport(parsed: OcxParsedRequest, sourceCompatib
       const firstText = typeof message.content === "string" ? message.content
         : message.content.find(part => part.type === "text" && part.text.trim());
       const leading = (typeof firstText === "string" ? firstText : firstText?.type === "text" ? firstText.text : "").trimStart();
-      if (leading.startsWith(PI_SUMMARY_MESSAGE) || leading.startsWith(PI_SUMMARY_INSTRUCTION)) throw unsupported();
+      if (leading.startsWith(PI_SUMMARY_INSTRUCTION) || (leading.startsWith(PI_SUMMARY_MESSAGE) && message !== checkpoint)) throw unsupported();
       appendRecord({ role: message.role }, message);
     }
   }

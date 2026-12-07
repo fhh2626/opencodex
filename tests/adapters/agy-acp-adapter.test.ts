@@ -215,6 +215,26 @@ describe("agy ACP history encoding", () => {
     expect(history.current.context.messages).toEqual([request.context.messages.at(-1)]);
   });
 
+  test("archives the leading Pi checkpoint verbatim without treating it as the current user turn", () => {
+    const prefix = "The conversation history before this point was compacted into the following summary:";
+    const content = `${prefix}\n\n<summary>\nFixture 匹配 🙂\n\n---\n\n**Turn Context (split turn):**\n\nRetained context.\n\n<modified-files>\nfixture.ts\n</modified-files>\n</summary>`;
+    const system = { role: "developer", content: "fixture developer", timestamp: 0 } as const;
+    const checkpoint = { role: "user", content, timestamp: 1 } as const;
+    const kept = { role: "assistant" as const, content: [{ type: "text" as const, text: "kept reply" }], timestamp: 2 };
+    const current = { role: "user", content: "current question", timestamp: 3 } as const;
+    const build = (messages: OcxParsedRequest["context"]["messages"]) => parsed({ context: { messages } });
+    const plan = prepareAgyHistoryImport(build([system, checkpoint, kept, current]))!;
+    const archive = plan.chunks.flatMap(chunk => chunk.flatMap(part => part.type === "text" ? [part.text] : [])).join("");
+    expect(archive.trimEnd().split("\n").map(line => JSON.parse(line))).toEqual([
+      { role: "developer", content: system.content }, { role: "user", content }, { role: "assistant", content: kept.content },
+    ]);
+    expect(plan.current.context.messages).toEqual([current]);
+    const malformed = { ...checkpoint, content: `${prefix}\nnot a Pi wrapper` };
+    expect(() => prepareAgyHistoryImport(build([malformed, kept, current]))).toThrow("complete text history");
+    expect(() => prepareAgyHistoryImport(build([kept, checkpoint, current]))).toThrow("complete text history");
+    expect(prepareAgyHistoryImport(build([checkpoint]))).toBeUndefined();
+  });
+
   test("keeps native images at their exact positions in a fragmented archive", () => {
     const user = { role: "user", content: "now", timestamp: 3 } as const;
     const imageUrl = "data:image/jpeg;base64,AQ==";

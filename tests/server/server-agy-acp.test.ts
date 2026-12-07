@@ -300,6 +300,40 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
     } finally { await server.stop(true); }
   }), 20_000);
 
+  test.each([true, false])("first ACP import preserves Pi compaction history and binds once (retained turns: %s)", retained => withHistoryImportSetting(undefined, async () => {
+    saveConfig({ ...config(), apiKeys: [] });
+    const server = startServer(0);
+    const thread = crypto.randomUUID();
+    const summary = (text: string) => ({ role: "user", content: [{ type: "input_text",
+      text: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${text}\n</summary>`,
+    }] });
+    const checkpoint = summary("Fixture summary from a previous provider.\n\n<read-files>\nfixture.ts\n</read-files>");
+    const earlier = retained ? [
+      { role: "user", content: "retained user message" },
+      { type: "function_call", call_id: "call_kept", name: "fixture", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_kept", output: "retained tool result" },
+      { role: "assistant", content: "retained answer" },
+    ] : [];
+    const input = [checkpoint, ...earlier, ...responsesBody.input];
+    const send = async (items: unknown[], sessionId = thread, retry = "0") => (await globalThis.fetch(new URL("/v1/responses", server.url), {
+      method: "POST", headers: { "content-type": "application/json", "session-id": sessionId, "x-stainless-retry-count": retry },
+      body: JSON.stringify({ ...responsesBody, input: items, prompt_cache_key: sessionId }),
+    })).text();
+    try {
+      expect(await send(input, "", "0")).toContain("agy_acp_session_identity_required");
+      expect(await send(input, thread, "1")).toContain("agy_acp_session_unbound");
+      expect(recordedLaunches()).toEqual([]);
+      const result = await send(input);
+      expect(result).toContain("response.completed");
+      expect(result).not.toContain("OCX_HISTORY_RECEIVED");
+      const tail = [{ role: "assistant", content: "fake acp answer for gemini-4-argon" }, { role: "user", content: "follow-up" }];
+      expect(await send([summary("different unverified summary"), ...input.slice(1), ...tail])).toContain("agy_acp_session_conflict");
+      expect(await send([...input, ...tail])).toContain("response.completed");
+      expect(readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => /session\/(new|resume|prompt)/.test(method)))
+        .toEqual(["session/new", "session/prompt", "session/prompt", "session/resume", "session/prompt"]);
+    } finally { await server.stop(true); }
+  }), 20_000);
+
   test("Responses imports a Pi-shaped historical tool image and resumes without replaying it", () => withHistoryImportSetting(undefined, async () => {
     saveConfig(config());
     const headers = { "content-type": "application/json", "session-id": crypto.randomUUID(), authorization: fixtureBearer };
