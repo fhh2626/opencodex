@@ -1,5 +1,5 @@
 import { admitAgyFirstTurn } from "../../src/adapters/agy-acp/first-turn";
-import { agyHistoryChunkPrompt, prepareAgyHistoryImport } from "../../src/adapters/agy-acp/history-import";
+import { admitAgyHistoryImport, agyHistoryChunkPrompt, prepareAgyHistoryImport } from "../../src/adapters/agy-acp/history-import";
 /**
  * Antigravity ACP adapter driven against a scripted fake ACP child (plan 080). No real agy runs.
  */
@@ -126,8 +126,9 @@ async function run(agent: ReturnType<typeof script>, opts: {
   parsed?: OcxParsedRequest; headers?: Headers; comboAttempt?: boolean; subagentFallback?: boolean; internalDecisionCall?: boolean; local?: boolean;
   agyAcpUnattendedHttpTurn?: boolean;
   describeAgyPromptImages?: IncomingMeta["describeAgyPromptImages"];
+  admitHistory?: boolean;
   deps?: Partial<AgyAcpDeps>; abort?: AbortController; beforeRun?: (child: FakeChild) => void;
-  sendAccounting?: Pick<IncomingMeta, "sendBudget" | "beforePhysicalSend" | "onPhysicalSend">;
+  sendAccounting?: Pick<IncomingMeta, "sendBudget" | "beforePhysicalSend" | "onPhysicalSend" | "fundAgyHistoryImport">;
 } = {}): Promise<Harness> {
   const h: Harness = { events: [], sent: [], spawned: 0, probed: 0, args: [], env: {}, cwd: "", removed: false };
   const adapter = createAgyAcpAdapter(provider, {
@@ -153,6 +154,7 @@ async function run(agent: ReturnType<typeof script>, opts: {
     headers.set("x-opencodex-agy-new-session", "true");
   }
   if (headers.get("x-opencodex-agy-new-session") === "true") admitAgyFirstTurn(request);
+  if (opts.admitHistory) admitAgyHistoryImport(request);
   const go = () => adapter.runTurn!(request, {
     headers,
     agyAcpUnattendedHttpTurn: opts.agyAcpUnattendedHttpTurn,
@@ -1524,6 +1526,119 @@ describe("host tools and multimodal replay", () => {
       expect(errorCode(second)).toBe(mode === "no owner" ? "agy_acp_session_identity_required"
         : ["expired upstream", "missing config"].includes(mode) ? "agy_acp_session_resume_failed"
           : mode === "other owner" ? "agy_acp_session_unbound" : "agy_acp_session_conflict");
+    }
+  });
+
+  test.each(["loaded", "wrong ID", "missing ID", "load ambiguous", "load auth", "wrong missing ID", "no admission", "rebuilt", "projected current image", "rejected candidate before send", "uncertain creation", "interrupted archive", "uncertain new prompt"])("bound automatic recovery: %s", async mode => {
+    const request = parsed({ _codexOwnThreadId: crypto.randomUUID() });
+    request.context.messages[0]!.content = "archive start " + "x".repeat(150_000) + " archive end";
+    const agentCapabilities = { loadSession: true, sessionCapabilities: { resume: {} } };
+    const first = await run(script((frame, api) => {
+      if (frame.method !== "initialize") return;
+      api.reply(frame.id, { protocolVersion: 1, agentCapabilities });
+      return true;
+    }), { parsed: request, headers: newSessionHeaders() });
+    expect(terminal(first)).toMatchObject([{ type: "done" }]);
+    request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "hello" }], timestamp: 1 },
+      { role: "user", content: mode === "projected current image"
+        ? [{ type: "text", text: "current question" }, { type: "image", imageUrl: "data:image/png;base64,AQ==" }]
+        : "current question", timestamp: 2 });
+    let chunks = 0;
+    let newSessions = 0;
+    const agent = script((frame, api, state) => {
+      if (frame.method === "initialize") api.reply(frame.id, { protocolVersion: 1, agentCapabilities });
+      else if (frame.method === "session/resume") {
+        if (frame.params.sessionId === "replacement") api.reply(frame.id, { sessionId: "replacement", configOptions: state.config });
+        else api.error(frame.id, -32603, "Failed to read session s1; retry, or load it with session/load");
+      } else if (frame.method === "session/load") {
+        expect(frame.params.sessionId).toBe("s1");
+        if (["loaded", "wrong ID", "missing ID"].includes(mode)) {
+          api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "restored history must not stream" } });
+          api.reply(frame.id, { sessionId: mode === "loaded" ? "s1" : mode === "wrong ID" ? "other" : undefined, configOptions: state.config });
+        } else if (mode === "load ambiguous") api.error(frame.id, -32603, "storage temporarily unavailable");
+        else if (mode === "load auth") api.error(frame.id, -32000, "auth");
+        else api.error(frame.id, -32002, mode === "wrong missing ID" ? "Session not found: other" : "Session not found: s1");
+      } else if (frame.method === "session/new") {
+        if (mode === "uncertain creation") { api.exit(1); return true; }
+        const configOptions = mode === "rejected candidate before send" && ++newSessions === 1
+          ? [modelOption("gemini-4-argon", ["gemini-4-argon"])] : state.config;
+        api.reply(frame.id, { sessionId: "replacement", configOptions });
+      } else if (frame.method === "session/prompt") {
+        if (frame.params.sessionId !== "replacement") return;
+        const archive = frame.params.prompt[0].text.startsWith("OpenCodex is transferring archived conversation data");
+        if (archive) {
+          if (mode === "interrupted archive") { api.exit(1); return true; }
+          api.notify({ sessionUpdate: "usage_update", used: ++chunks * 35_000, size: 1_048_576 }, "replacement");
+        } else if (mode === "uncertain new prompt") { api.exit(1); return true; }
+        api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: archive ? "OCX_HISTORY_RECEIVED" : "replacement answer" } }, "replacement");
+        api.reply(frame.id, { stopReason: "end_turn" });
+      } else return;
+      return true;
+    });
+    const funded: number[] = [];
+    const sends: number[] = [];
+    const opts = { parsed: request, admitHistory: mode !== "no admission",
+      describeAgyPromptImages: mode !== "projected current image" ? undefined : async (prompt: OcxParsedRequest) => {
+        expect(prompt.context.messages).toEqual(request.context.messages.slice(-1));
+        return { ...prompt, context: { ...prompt.context, messages: [{ role: "user" as const, timestamp: 2,
+          content: "current question\nfixture image description" }] } };
+      } };
+    const result = await run(agent, { ...opts, sendAccounting: {
+      fundAgyHistoryImport: n => funded.push(n), onPhysicalSend: ({ ordinal }) => sends.push(ordinal),
+    } });
+    const prompts = result.sent.filter(f => f.method === "session/prompt");
+    const prefix = ["initialize", "session/resume", "session/load"];
+    if (mode === "loaded") {
+      expect(methods(result)).toEqual([...prefix, "session/prompt"]);
+      expect(prompts[0]!.params.sessionId).toBe("s1");
+      expect(prompts[0]!.params.prompt[0].text).toContain("current question");
+      expect(prompts[0]!.params.prompt[0].text).not.toContain("archive start");
+      expect(JSON.stringify(result.events)).not.toContain("restored history must not stream");
+      expect(sends).toEqual([1]);
+      expect(funded).toEqual([]);
+      expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    } else if (mode === "rejected candidate before send" || mode === "uncertain creation") {
+      expect(methods(result)).toEqual([...prefix, "session/new"]);
+      expect(sends).toEqual([]);
+      expect(errorCode(result)).toBe(mode === "uncertain creation" ? "agy_acp_protocol" : "agy_acp_model_not_offered");
+      const retry = await run(agent, opts);
+      if (mode === "uncertain creation") {
+        expect(errorCode(retry)).toBe("agy_acp_session_conflict");
+        expect(methods(retry)).toEqual(prefix);
+      } else {
+        expect(terminal(retry)).toMatchObject([{ type: "done" }]);
+        expect(methods(retry)).toEqual([...prefix, "session/new", ...Array(3).fill("session/prompt")]);
+      }
+    } else if (mode === "rebuilt" || mode === "projected current image" || mode === "interrupted archive" || mode === "uncertain new prompt") {
+      const promptCount = mode === "interrupted archive" ? 1 : 3;
+      expect(methods(result)).toEqual([...prefix, "session/new", ...Array(promptCount).fill("session/prompt")]);
+      expect(funded).toEqual([3]);
+      expect(sends).toEqual([1, 2, 3].slice(0, promptCount));
+      expect(prompts[0]!.params.prompt[0].text).toContain("archive start");
+      expect(JSON.stringify(result.events)).not.toContain("OCX_HISTORY_RECEIVED");
+      if (mode === "rebuilt" || mode === "projected current image") {
+        expect(prompts[1]!.params.prompt[0].text).toContain("archive end");
+        expect(prompts[2]!.params.prompt).toEqual([{ type: "text", text: "[System]\nbe brief\n\n[User]\ncurrent question"
+          + (mode === "projected current image" ? "\nfixture image description" : "") }]);
+        expect(terminal(result)).toMatchObject([{ type: "done" }]);
+        request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "replacement answer" }], timestamp: 3 },
+          { role: "user", content: "next after recovery", timestamp: 4 });
+        const next = await run(agent, opts); // New adapter and SQLite connection.
+        expect(methods(next)).toEqual(["initialize", "session/resume", "session/prompt"]);
+        expect(next.sent[1]!.params.sessionId).toBe("replacement");
+        expect(next.sent[2]!.params.prompt[0].text).toContain("next after recovery");
+        expect(next.sent[2]!.params.prompt[0].text).not.toContain("archive");
+      } else {
+        expect(errorCode(result)).toBe(mode === "interrupted archive" ? "agy_acp_history_import_failed" : "agy_acp_protocol");
+        const retry = await run(agent, opts);
+        expect(errorCode(retry)).toBe("agy_acp_session_conflict");
+        expect(methods(retry)).toEqual([]);
+      }
+    } else {
+      expect(methods(result)).toEqual(prefix);
+      expect(sends).toEqual([]);
+      expect(funded).toEqual([]);
+      expect(errorCode(result)).toBe(mode === "load auth" ? "agy_login_required" : "agy_acp_session_resume_failed");
     }
   });
 

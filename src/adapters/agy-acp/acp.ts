@@ -75,10 +75,18 @@ export function methodNotFoundFrame(id: JsonRpcId): Frame {
   return { jsonrpc: "2.0", id, error: { code: ACP_METHOD_NOT_FOUND, message: "Method not found" } };
 }
 
+export type AcpReplyError = { code?: unknown; message?: unknown };
+
+/** Match only the CLI's targeted diagnostics; never surface child-authored error text. */
+export function sessionReadFailure(error: AcpReplyError, id: string): "missing" | "try-load" | undefined {
+  if (error.code === -32002 && error.message === `Session not found: ${id}`) return "missing";
+  if (error.code === -32603 && error.message === `Failed to read session ${id}; retry, or load it with session/load`) return "try-load";
+}
+
 export type ClassifiedFrame =
   | { kind: "request"; id: JsonRpcId; method: string; params: unknown }
   | { kind: "notification"; method: string; params: unknown }
-  | { kind: "response"; id: JsonRpcId; result?: unknown; error?: { code?: unknown } }
+  | { kind: "response"; id: JsonRpcId; result?: unknown; error?: AcpReplyError }
   | { kind: "invalid" };
 
 const isId = (value: unknown): value is JsonRpcId =>
@@ -93,7 +101,7 @@ export function classifyFrame(frame: unknown): ClassifiedFrame {
     return isId(f.id) ? { kind: "request", id: f.id, method: f.method, params: f.params } : { kind: "invalid" };
   }
   if (isId(f.id) && ("result" in f || "error" in f)) {
-    const error = f.error && typeof f.error === "object" ? f.error as { code?: unknown } : undefined;
+    const error = f.error && typeof f.error === "object" && !Array.isArray(f.error) ? f.error as AcpReplyError : undefined;
     return { kind: "response", id: f.id, ...(error ? { error } : { result: f.result }) };
   }
   return { kind: "invalid" };

@@ -22,6 +22,8 @@ let config = [{ id: "model", name: "Model", category: "model", type: "select", c
 const write = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
 const imageCapabilityFile = process.env.AGY_FAKE_IMAGE_CAPABILITY_FILE;
 const acceptsImages = !!imageCapabilityFile && existsSync(imageCapabilityFile);
+const missingSessionFile = process.env.AGY_FAKE_MISSING_SESSION_FILE;
+const missingSession = !!missingSessionFile && existsSync(missingSessionFile);
 let buffer = "";
 let archived = 0;
 process.stdin.setEncoding("utf8");
@@ -34,7 +36,8 @@ process.stdin.on("data", (chunk: string) => {
     if (process.env.AGY_FAKE_METHODS_FILE) appendFileSync(process.env.AGY_FAKE_METHODS_FILE, `${frame.method}\n`);
     if (frame.method === "initialize") {
       const reply = () => write({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: {
-        sessionCapabilities: { resume: {} }, ...(acceptsImages ? { promptCapabilities: { image: true } } : {}),
+        sessionCapabilities: { resume: {} }, ...(missingSession ? { loadSession: true } : {}),
+        ...(acceptsImages ? { promptCapabilities: { image: true } } : {}),
       } } });
       const gate = process.env.AGY_FAKE_INIT_GATE;
       if (gate && existsSync(gate)) {
@@ -48,7 +51,13 @@ process.stdin.on("data", (chunk: string) => {
     else if (frame.method === "session/new") write({ jsonrpc: "2.0", id: frame.id, result: { sessionId: `fake-${crypto.randomUUID()}`, configOptions: config } });
     else if (frame.method === "session/resume") {
       if (!frame.params.sessionId.startsWith("fake-")) throw new Error("unexpected fixture session ID");
-      write({ jsonrpc: "2.0", id: frame.id, result: { sessionId: frame.params.sessionId, configOptions: config } });
+      const id: string = frame.params.sessionId;
+      write({ jsonrpc: "2.0", id: frame.id, ...(missingSession
+        ? { error: { code: -32603, message: `Failed to read session ${id}; retry, or load it with session/load` } }
+        : { result: { sessionId: id, configOptions: config } }) });
+    }
+    else if (frame.method === "session/load" && missingSession) {
+      write({ jsonrpc: "2.0", id: frame.id, error: { code: -32002, message: `Session not found: ${frame.params.sessionId}` } });
     }
     else if (frame.method === "session/set_config_option") {
       config = config.map(option => option.id === frame.params.configId ? { ...option, currentValue: frame.params.value } : option);

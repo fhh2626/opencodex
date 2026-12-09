@@ -112,6 +112,15 @@ export function continuationInput(parsed: OcxParsedRequest, storedCursor: string
   return { ...parsed, context: { ...parsed.context, messages: tail } };
 }
 
+/** Resume can correlate a pending tool or accept an omitted refusal. Neither is a
+ * sufficient proof for rebuilding: only an exact, acknowledged text turn may seed this import. */
+export function canRebuildAgyHistory(input: OcxParsedRequest, storedCursor: string | null): boolean {
+  if (!storedCursor || input.context.messages.length !== 1 || input.context.messages[0]?.role !== "user") return false;
+  // The caller has already validated this cursor and the preceding transcript with continuationInput.
+  const cursor = JSON.parse(storedCursor) as SessionCursor;
+  return !cursor.tool && !cursor.answerMayBeOmitted && cursor.answer !== digest("");
+}
+
 export function agyAcpThreadId(parsed: OcxParsedRequest): string | undefined {
   const thread = parsed._agyAcpThreadId ?? parsed._codexOwnThreadId;
   if (thread && thread.length <= 512) return thread;
@@ -185,11 +194,11 @@ export function openAgySessionStore(home: string) {
     db.run("INSERT OR REPLACE INTO agy_summary_receipts VALUES (?, ?)", [proof, now]);
     db.run("DELETE FROM agy_summary_receipts WHERE proof IN (SELECT proof FROM agy_summary_receipts ORDER BY expires DESC LIMIT -1 OFFSET ?)", [SUMMARY_TABLE_LIMIT]);
   });
-  const settleRotation = db.transaction((key: string, lease: string, oldId: string, newId: string, cursor: SessionCursor) => {
+  const settleRotation = db.transaction((key: string, lease: string, oldId: string, newId: string, cursor: SessionCursor, fromPhase: "preparing" | "sending") => {
     if (db.run(`UPDATE agy_sessions SET id=?, cursor=?, phase='ready', lease=NULL
-      WHERE key=? AND lease=? AND id=? AND phase='preparing' AND EXISTS
+      WHERE key=? AND lease=? AND id=? AND phase=? AND EXISTS
         (SELECT 1 FROM agy_rotations WHERE key=? AND previous_id=? AND lease=? AND candidate_id=?)`,
-    [newId, JSON.stringify(cursor), key, lease, oldId, key, oldId, lease, newId]).changes !== 1) return false;
+    [newId, JSON.stringify(cursor), key, lease, oldId, fromPhase, key, oldId, lease, newId]).changes !== 1) return false;
     db.run("DELETE FROM agy_rotations WHERE key=? AND previous_id=?", [key, oldId]);
     return true;
   });
@@ -227,8 +236,14 @@ export function openAgySessionStore(home: string) {
     bindRotation: (key: string, oldId: string, lease: string, id: string) => db.run(
       "UPDATE agy_rotations SET candidate_id=? WHERE key=? AND previous_id=? AND lease=? AND candidate_id IS NULL",
       [id, key, oldId, lease]).changes === 1,
-    settleRotation: (key: string, lease: string, oldId: string, id: string, cursor: SessionCursor) =>
-      settleRotation.immediate(key, lease, oldId, id, cursor),
+    // An acknowledged candidate with a still-preparing rebuild never received a prompt.
+    // Keep ambiguous creations and all candidates that have started sending.
+    releaseUnusedRebuild: (key: string, oldId: string, lease: string) => db.run(
+      `DELETE FROM agy_rotations WHERE key=? AND previous_id=? AND lease=? AND candidate_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM agy_sessions WHERE key=? AND id=? AND lease=? AND phase='preparing')`,
+      [key, oldId, lease, key, oldId, lease]),
+    settleRotation: (key: string, lease: string, oldId: string, id: string, cursor: SessionCursor, fromPhase: "preparing" | "sending" = "preparing") =>
+      settleRotation.immediate(key, lease, oldId, id, cursor, fromPhase),
   };
 }
 

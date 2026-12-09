@@ -23,7 +23,7 @@ import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import {
   ACP_AUTH_REQUIRED, MAX_ACP_LINE_BYTES, MAX_ACP_TOTAL_BYTES, acpSystemText, acpTerminal, acpUpdateToEvents,
   acpPromptBlocks, AcpPromptTooLarge, UnsupportedAcpMedia, classifyFrame, initializeFrame, mapAcpUsage, methodNotFoundFrame, permissionCancelledFrame, type AcpPromptBlock,
-  sessionCancelFrame, sessionNewFrame, sessionPromptFrame, setConfigOptionFrame, type AcpFailureCode, type JsonRpcId,
+  sessionCancelFrame, sessionNewFrame, sessionPromptFrame, sessionReadFailure, setConfigOptionFrame, type AcpFailureCode, type AcpReplyError, type JsonRpcId,
 } from "./acp";
 import {
   currentSelection, effortLabels, findSelector, matchValue, parseConfigOptions, proveModel,
@@ -32,7 +32,7 @@ import {
 import { AGY_ACP_MIN_VERSION, AGY_INSTALL_HINT, MAX_AGY_VERSION_OUTPUT_LENGTH, probeAgyVersion, readAgyExecutable, resolveAgyBinary, type AgyVersionProbe } from "./binary";
 import { AgyAcpCleanupError, AgyAcpTreeCleanupError, agySpawnCreatedNoProcess, createTurnWorkspace, defaultAgyAcpSpawn, reapProcessTree, type AgyAcpChild, type AgyAcpSpawn, type TurnWorkspace } from "./process";
 import { agyCatalogSelection, launchForProfile } from "./profiles";
-import { agyAcpThreadId, compactedContinuation, continuationInput, newSessionLease, openAgySessionStore, sessionCursor, sessionKey, sessionScope } from "./continuation";
+import { agyAcpThreadId, canRebuildAgyHistory, compactedContinuation, continuationInput, newSessionLease, openAgySessionStore, sessionCursor, sessionKey, sessionScope } from "./continuation";
 import { isolatedSummaryInput, MAX_SUMMARY_PROMPT_BYTES, MAX_SUMMARY_TEXT_BYTES, scopedSummaryDigest } from "./compaction";
 import { durableAgyAcpPrincipal, validAgyAcpPrincipalSeed } from "./principal";
 import { takeAgyFirstTurn } from "./first-turn";
@@ -329,7 +329,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         }
         const lease = newSessionLease();
         try {
-          await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history });
+          await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history, historyAdmitted });
         } finally {
           try { if (!summary && key) store.releasePreparation(key, lease); } finally { store.close(); }
         }
@@ -344,8 +344,10 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
     emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
     store: ReturnType<typeof openAgySessionStore>; key: string; lease: string; firstTurn: boolean; summary?: string; history?: AgyHistoryImport;
+    historyAdmitted?: () => boolean;
   }): Promise<void> {
-    const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease, firstTurn, summary, history } = turn;
+    const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease, firstTurn, summary, historyAdmitted } = turn;
+    let { history } = turn;
     let profile: ReturnType<typeof launchForProfile>;
     let profileScope: string;
     try {
@@ -393,7 +395,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       return;
     }
     let promptInput = history?.current ?? input;
-    const rotationFrom = rotation ? binding?.id ?? undefined : undefined;
+    let rotationFrom = rotation ? binding?.id ?? undefined : undefined;
     if (binding?.id) {
       let acquired: boolean;
       try { acquired = store.prepare(key, binding.id, binding.cursor, lease); } catch {
@@ -416,13 +418,16 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       return;
     }
 
-    type Pending = "initialize" | "session/new" | "session/resume" | "set_model" | "set_thought" | "history" | "prompt";
+    type SessionRead = "session/resume" | "session/load";
+    type Pending = "initialize" | "session/new" | SessionRead | "set_model" | "set_thought" | "history" | "prompt";
     const outstanding = new Map<JsonRpcId, Pending>();
     let nextId = 1;
     let settled = false;
     let spawnFailed = false;
     let sessionId: string | undefined;
-    const resumeId = rotation ? undefined : binding?.id ?? undefined;
+    let resumeId = rotation ? undefined : binding?.id ?? undefined;
+    let canResume = false;
+    let canLoad = false;
     let answer = "";
     let resumeConfig: unknown;
     let systemOnSession = false;
@@ -517,7 +522,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             try {
               const cursor = sessionCursor(parsed.context.messages, answer,
                 tool && call ? { host: call.id, native: tool.id } : undefined, acknowledgedFailure);
-              const saved = rotationFrom ? store.settleRotation(key, lease, rotationFrom, sessionId, cursor)
+              const saved = rotationFrom ? store.settleRotation(key, lease, rotationFrom, sessionId, cursor, history ? "sending" : "preparing")
                 : store.settlePrompt(key, lease, cursor);
               if (!saved) throw new Error("session changed");
               for (const event of tool?.events ?? []) emit(event);
@@ -649,7 +654,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             prompting = true;
             historyInFlight = archive;
             if (archive) { historyAnswer = ""; contextUsage = undefined; }
-            incoming.onPhysicalSend?.({ ordinal: ++sendOrdinal });
+            sendOrdinal++;
+            incoming.onPhysicalSend?.({ ordinal: sendOrdinal });
             outstanding.set(promptId, archive ? "history" : "prompt");
             stdin.write(promptLine);
             if (archive) emit({ type: "heartbeat", replayUnsafe: true });
@@ -672,7 +678,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       try {
         const reserved = summary
           ? store.reserveSummary(scopedSummaryDigest(store.principalSecret, summaryScope, "input", summary))
-          : rotation && rotationFrom && binding?.cursor ? store.reserveRotation(key, rotationFrom, binding.cursor, lease)
+          : rotationFrom && binding?.cursor ? store.reserveRotation(key, rotationFrom, binding.cursor, lease)
             : store.reserveCreation(key, scope, lease);
         if (!reserved) {
           return finish(sessionFailure("agy_acp_session_conflict", "This ACP request already has a session or a pending creation."));
@@ -684,7 +690,45 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       request("session/new", id => sessionNewFrame(id, workspace.dir, systemOnSession ? system : undefined, tools.servers));
     }
 
-    function openInitializedSession(canResume: boolean): void {
+    function readSession(method: SessionRead): void {
+      resumeConfig = undefined;
+      request(method, id => ({ jsonrpc: "2.0", id, method,
+        params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
+    }
+
+    function rebuildMissingSession(): boolean {
+      // Admission comes from an explicit interactive turn. The bound-session proof and lease
+      // have already been checked, and this turn has not dispatched a prompt.
+      if (!canResume || !historyAdmitted || !input || !binding || !resumeId || sendOrdinal !== 0
+        || !canRebuildAgyHistory(input, binding.cursor)) return false;
+      try {
+        const candidate = prepareAgyHistoryImport(parsed, historyAdmitted);
+        if (!candidate) return false;
+        if (candidate.hasImages && !allowsImage) {
+          finish(invalidRequest("agy_acp_history_unsupported", "This Antigravity CLI did not advertise image input. The historical images were not imported."));
+          return true;
+        }
+        const sends = candidate.chunks.length + 1;
+        incoming.fundAgyHistoryImport?.(sends);
+        if (incoming.sendBudget && incoming.sendBudget.remainingBaseSends(sends) < sends) {
+          finish(undefined, false, { error: new SendBudgetExhaustedError() });
+          return true;
+        }
+        history = candidate;
+      } catch (error) {
+        if (!(error instanceof AgyHistoryImportError)) throw error;
+        finish(invalidRequest(error.code, error.message));
+        return true;
+      }
+      rotationFrom = resumeId;
+      resumeId = undefined;
+      // The verified suffix is exactly one user message. Keep its outgoing image
+      // projection, if any; the archive and persisted cursor use the original messages.
+      openInitializedSession();
+      return true;
+    }
+
+    function openInitializedSession(): void {
       if (settled) return;
       if (incoming.abortSignal?.aborted) return onAbort();
       if (history) {
@@ -699,31 +743,37 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         }
       }
       if (!resumeId) return newSession();
-      if (!canResume) return finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming the stored session."));
-      request("session/resume", id => ({ jsonrpc: "2.0", id, method: "session/resume",
-        params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
+      if (canResume) return readSession("session/resume");
+      if (canLoad) return readSession("session/load");
+      finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming or loading the stored session."));
     }
 
-    function onReply(kind: Pending, result: unknown, error: { code?: unknown } | undefined): void {
+    function onReply(kind: Pending, result: unknown, error: AcpReplyError | undefined): void {
       if (error) {
         if (error.code === ACP_AUTH_REQUIRED) return fail("agy_login_required");
-        if (kind === "session/resume") return finish(sessionFailure("agy_acp_session_resume_failed", "Antigravity declined to resume the stored session. No replacement session was created."));
+        if (kind === "session/resume" || kind === "session/load") {
+          const why = resumeId ? sessionReadFailure(error, resumeId) : undefined;
+          if (kind === "session/resume" && canLoad && why) return readSession("session/load");
+          if (why === "missing" && rebuildMissingSession()) return;
+          return finish(sessionFailure("agy_acp_session_resume_failed", "Antigravity could not restore the stored session. No replacement session was created."));
+        }
         const code = typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : undefined;
         return fail("agy_acp_protocol", `${kind} failed${code !== undefined ? `, code ${code}` : ""}`);
       }
       const r = result && typeof result === "object" ? result as Record<string, unknown> : {};
       if (kind === "initialize") {
         if (r.protocolVersion !== 1) return fail("agy_acp_protocol", "initialize: unsupported protocol version");
-        const caps = r.agentCapabilities as { promptCapabilities?: { image?: boolean }; sessionCapabilities?: { systemPrompt?: unknown; resume?: unknown } } | undefined;
+        const caps = r.agentCapabilities as { loadSession?: unknown; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { systemPrompt?: unknown; resume?: unknown } } | undefined;
         allowsImage = caps?.promptCapabilities?.image === true;
         const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
         systemOnSession = !!system && !!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object";
         const resume = caps?.sessionCapabilities?.resume;
-        const canResume = !!resume && typeof resume === "object" && !Array.isArray(resume);
+        canResume = !!resume && typeof resume === "object" && !Array.isArray(resume);
+        canLoad = caps?.loadSession === true;
         if (history && !canResume) return finish(historyRejected());
         if (history?.hasImages && !allowsImage) return finish(invalidRequest("agy_acp_history_unsupported",
           "This Antigravity CLI did not advertise image input. The historical images were not imported."));
-        if (resumeId && !canResume) return openInitializedSession(false);
+        if (resumeId && !canResume && !canLoad) return openInitializedSession();
         const describe = incoming.describeAgyPromptImages;
         if (!allowsImage && describe) {
           try {
@@ -738,7 +788,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
                 if (settled) return;
                 if (!projected) return finish(invalidRequest("unsupported_input_modality", "This ACP session did not advertise image input and no complete image description is available."));
                 promptInput = projected;
-                openInitializedSession(canResume);
+                openInitializedSession();
               }).catch(error => finish(undefined, false, { error }));
               return;
             }
@@ -746,12 +796,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             return finish(undefined, false, { error });
           }
         }
-        return openInitializedSession(canResume);
+        return openInitializedSession();
       }
-      if (kind === "session/new" || kind === "session/resume") {
-        const initialState = parseConfigOptions(r.configOptions ?? (kind === "session/resume" ? resumeConfig : undefined));
-        if (kind === "session/resume") {
-          if (!resumeId || (r.sessionId !== undefined && r.sessionId !== resumeId) || !initialState) {
+      if (kind === "session/new" || kind === "session/resume" || kind === "session/load") {
+        const initialState = parseConfigOptions(r.configOptions ?? (kind !== "session/new" ? resumeConfig : undefined));
+        if (kind !== "session/new") {
+          const wrongId = kind === "session/load" ? r.sessionId !== resumeId : r.sessionId !== undefined && r.sessionId !== resumeId;
+          if (!resumeId || wrongId || !initialState) {
             return finish(sessionFailure("agy_acp_session_resume_failed", "Antigravity did not confirm the stored session and its configuration."));
           }
           sessionId = resumeId;
@@ -759,7 +810,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           if (typeof r.sessionId !== "string" || !r.sessionId) return fail("agy_acp_protocol", "session/new: no session");
           sessionId = r.sessionId;
           try {
-            if (rotation && rotationFrom) {
+            if (rotationFrom) {
               if (sessionId === rotationFrom || !store.bindRotation(key, rotationFrom, lease, sessionId)) throw new Error("session changed");
             } else if (!summary && !store.bind(key, lease, sessionId)) throw new Error("session changed");
           } catch {
@@ -1010,6 +1061,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
     if (incoming.abortSignal?.aborted) onAbort();
     else request("initialize", id => initializeFrame(id, deps.clientVersion ?? process.env.OPENCODEX_VERSION ?? "0.0.0"));
-    await finished;
+    try { await finished; } finally {
+      if (rotationFrom && history) store.releaseUnusedRebuild(key, rotationFrom, lease);
+    }
   }
 }

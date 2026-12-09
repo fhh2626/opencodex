@@ -52,7 +52,7 @@ beforeEach(() => {
   process.env.AGY_FAKE_ARGS_FILE = "must-not-reach-the-child";
   const wrapper = join(testDir, "agy");
   writeFileSync(wrapper, `#!/bin/sh
-AGY_FAKE_INIT_GATE=${shellLiteral(join(testDir, "init-gate"))} AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} AGY_FAKE_IMAGE_CAPABILITY_FILE=${shellLiteral(join(testDir, "image-capability"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
+AGY_FAKE_INIT_GATE=${shellLiteral(join(testDir, "init-gate"))} AGY_FAKE_ARGS_FILE=${shellLiteral(argsFile)} AGY_FAKE_METHODS_FILE=${shellLiteral(methodsFile)} AGY_FAKE_VERSION_FILE=${shellLiteral(join(testDir, "version.json"))} AGY_FAKE_IMAGE_CAPABILITY_FILE=${shellLiteral(join(testDir, "image-capability"))} AGY_FAKE_MISSING_SESSION_FILE=${shellLiteral(join(testDir, "missing-session"))} exec ${shellLiteral(process.execPath)} ${shellLiteral(fixturePath("agy-acp/fake-agy.ts"))} "$@"
 `);
   chmodSync(wrapper, 0o755);
   process.env.OPENCODEX_AGY_BIN = wrapper;
@@ -297,6 +297,48 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
       const methods = readFileSync(methodsFile, "utf8").trim().split("\n");
       expect(methods.filter(method => method === "session/new" || method === "session/resume")).toEqual(["session/new", "session/resume"]);
       expect(methods.filter(method => method === "session/prompt")).toHaveLength(12);
+    } finally { await server.stop(true); }
+  }), 20_000);
+
+  test("a missing bound session automatically reimports the supplied Pi history within the ingress budget", () => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    const headers = { "content-type": "application/json", session_id: crypto.randomUUID() };
+    const send = async (input: unknown[], retryCount?: string) => (await fetch(new URL("/v1/responses", server.url), {
+      method: "POST", headers: { ...headers, ...(retryCount === undefined ? {} : { "x-stainless-retry-count": retryCount }) },
+      body: JSON.stringify({ ...responsesBody, input }),
+    })).text();
+    const answer = { role: "assistant", content: "fake acp answer for gemini-4-argon" };
+    const input = [
+      { role: "user", content: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nSynthetic checkpoint\n</summary>" },
+      { role: "user", content: "earlier request that produced an image" },
+      { type: "function_call", call_id: "call_recovery_image", name: "fixture", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_recovery_image", output: [
+        { type: "input_text", text: "fixture expect native image" },
+        { type: "input_image", image_url: "data:image/png;base64,AQ==" },
+      ] },
+      { role: "user", content: "档案".repeat(226_000) },
+      { role: "assistant", content: "earlier response" },
+      ...responsesBody.input,
+    ];
+    const missing = join(testDir, "missing-session");
+    const methods = () => readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => /session\/(new|resume|load|prompt)$/.test(method));
+    try {
+      writeFileSync(join(testDir, "image-capability"), "");
+      expect(await send(input)).toContain("response.completed");
+      const before = methods().length;
+      writeFileSync(missing, "");
+      const continuation = [...input, answer, { role: "user", content: "new question after missing session" }];
+      expect(await send(continuation, "1")).toContain("agy_acp_session_resume_failed");
+      expect(methods().slice(before)).toEqual(["session/resume", "session/load"]);
+      const result = await send(continuation);
+      expect(result).toContain("response.completed");
+      expect(result).toContain("fake acp answer for gemini-4-argon");
+      expect(result).not.toContain("OCX_HISTORY_RECEIVED");
+      expect(methods().slice(before + 2)).toEqual(["session/resume", "session/load", "session/new", ...Array(11).fill("session/prompt")]);
+      unlinkSync(missing);
+      expect(await send([...continuation, answer, { role: "user", content: "continue normally" }])).toContain("response.completed");
+      expect(methods().slice(-2)).toEqual(["session/resume", "session/prompt"]);
     } finally { await server.stop(true); }
   }), 20_000);
 
