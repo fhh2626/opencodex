@@ -1206,4 +1206,80 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
       await server.stop(true);
     }
   }, WEBSOCKET_TEST_TIMEOUT_MS);
+
+  test("an explicit connection test opens ACP, but catalog refresh uses configured models", async () => {
+    const { managementFetch } = await import("../helpers/management-auth");
+    const { clearModelCache } = await import("../../src/codex/model-cache");
+    const base = config();
+    base.providers["antigravity-acp"]!.liveModels = true;
+    base.providers["antigravity-acp"]!.models = ["gemini-stale"];
+    saveConfig(base);
+    clearModelCache("antigravity-acp");
+    const server = startServer(0);
+    try {
+      const probe = await managementFetch(new URL("/api/providers/test?name=antigravity-acp", server.url), { method: "POST" });
+      expect(probe.status).toBe(200);
+      expect(await probe.json()).toMatchObject({ ok: true, models: 2, message: "Connected. 2 models." });
+
+      const refresh = await managementFetch(new URL("/api/model-discovery/refresh", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "antigravity-acp" }),
+      });
+      expect(refresh.status).toBe(200);
+      expect(await refresh.json()).toMatchObject({ ok: false, applicable: false, provider: "antigravity-acp", reason: "static_catalog" });
+
+      const modelsRes = await managementFetch(new URL("/api/models", server.url));
+      expect(modelsRes.status).toBe(200);
+      const rows = await modelsRes.json() as Array<{ id: string; provider?: string }>;
+      expect(rows.filter(m => m.provider === "antigravity-acp").map(m => m.id)).toContain("gemini-stale");
+
+      writeFileSync(join(testDir, "version.json"), JSON.stringify({ stdout: "SECRET_STDERR_LEAK\n", stderr: "SECRET_STDERR_LEAK\n", exitCode: 1 }));
+      writeFileSync(process.env.OPENCODEX_AGY_BIN!, readFileSync(process.env.OPENCODEX_AGY_BIN!, "utf8") + "\n");
+      const bad = await (await managementFetch(new URL("/api/providers/test?name=antigravity-acp", server.url), { method: "POST" })).json() as { ok: boolean; error?: string };
+      expect(bad).toMatchObject({ ok: false, error: "Antigravity CLI version check failed." });
+      expect(JSON.stringify(bad)).not.toContain("SECRET_STDERR_LEAK");
+    } finally {
+      clearModelCache("antigravity-acp");
+      await server.stop(true);
+    }
+  });
+
+  test("the explicit provider test passes provider proxy and CA but not host credentials", async () => {
+    const { managementFetch } = await import("../helpers/management-auth");
+    const { clearModelCache } = await import("../../src/codex/model-cache");
+    const previous = { SSL_CERT_FILE: process.env.SSL_CERT_FILE, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+    process.env.SSL_CERT_FILE = "/fixture/test-ca.pem";
+    process.env.OPENAI_API_KEY = "fixture-not-forwarded";
+    const wrapper = process.env.OPENCODEX_AGY_BIN!;
+    const script = readFileSync(wrapper, "utf8");
+    writeFileSync(wrapper, script.replace("#!/bin/sh\n", `#!/bin/sh
+if [ "$1" = acp ]; then
+  [ "$HTTPS_PROXY" = "http://proxy.example.test:8080/" ] || exit 31
+  [ "$SSL_CERT_FILE" = "/fixture/test-ca.pem" ] || exit 32
+  [ -z "$OPENAI_API_KEY" ] || exit 33
+fi
+`));
+    const base = config();
+    base.providers["antigravity-acp"]!.liveModels = true;
+    base.providers["antigravity-acp"]!.proxy = "http://proxy.example.test:8080";
+    saveConfig(base);
+    clearModelCache("antigravity-acp");
+    const server = startServer(0);
+    try {
+      const probe = await managementFetch(new URL("/api/providers/test?name=antigravity-acp", server.url), { method: "POST" });
+      expect(await probe.json()).toMatchObject({ ok: true, models: 2 });
+      const refresh = await managementFetch(new URL("/api/model-discovery/refresh", server.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "antigravity-acp" }),
+      });
+      expect(await refresh.json()).toMatchObject({ ok: false, applicable: false, reason: "static_catalog" });
+    } finally {
+      await server.stop(true);
+      clearModelCache("antigravity-acp");
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
 });

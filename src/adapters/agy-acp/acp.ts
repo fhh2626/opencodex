@@ -15,6 +15,7 @@
 import { renderReplay, MAX_ACP_PROMPT_BYTES, type ReplayBlock } from "./replay";
 export { AcpPromptTooLarge, MAX_ACP_PROMPT_BYTES } from "./replay";
 import { parseDataUrl } from "../image";
+import { parseAgyVersion, versionAtLeast } from "./binary";
 import type { AdapterEvent, OcxParsedRequest, OcxToolCall, OcxUsage } from "../../types";
 
 /** Hard ceiling on a single buffered stdout line. */
@@ -43,10 +44,38 @@ export function initializeFrame(id: JsonRpcId, clientVersion: string): Frame {
   };
 }
 
-export function sessionNewFrame(id: JsonRpcId, cwd: string, systemPrompt?: string, mcpServers: readonly object[] = []): Frame {
-  const params: Frame = { cwd, mcpServers };
-  if (systemPrompt) params.systemPrompt = { mode: "append", content: [{ type: "text", text: systemPrompt }] };
+export type AcpSystemPromptMode = "session" | "antigravity_meta";
+
+export function agyDisabledTools(version?: string): string[] {
+  const parsed = version === undefined ? undefined : parseAgyVersion(version);
+  return parsed && versionAtLeast(parsed, [1, 4, 2]) && !versionAtLeast(parsed, [1, 4, 6])
+    ? ["run_workflow", "schedule"] : ["schedule"];
+}
+
+export function detectAcpSystemPromptMode(agentCapabilities: unknown): AcpSystemPromptMode | undefined {
+  if (!agentCapabilities || typeof agentCapabilities !== "object") return undefined;
+  const caps = agentCapabilities as {
+    sessionCapabilities?: { systemPrompt?: unknown };
+    _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } };
+  };
+  if (caps.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object") return "session";
+  if (caps._meta?.antigravity?.systemPrompt?.append === true) return "antigravity_meta";
+}
+
+export function sessionNewFrame(id: JsonRpcId, cwd: string, systemPrompt?: string, mcpServers: readonly object[] = [],
+  systemPromptMode: AcpSystemPromptMode = "session", version?: string): Frame {
+  const antigravity: Frame = { disabledTools: agyDisabledTools(version) };
+  const params: Frame = { cwd, mcpServers, _meta: { antigravity } };
+  if (systemPrompt) {
+    if (systemPromptMode === "antigravity_meta") antigravity.systemPrompt = { append: systemPrompt };
+    else params.systemPrompt = { mode: "append", content: [{ type: "text", text: systemPrompt }] };
+  }
   return { jsonrpc: "2.0", id, method: "session/new", params };
+}
+
+export function sessionResumeFrame(id: JsonRpcId, sessionId: string, cwd: string, mcpServers: readonly object[] = [], version?: string,
+  method: "session/resume" | "session/load" = "session/resume"): Frame {
+  return { jsonrpc: "2.0", id, method, params: { sessionId, cwd, mcpServers, _meta: { antigravity: { disabledTools: agyDisabledTools(version) } } } };
 }
 
 export function setConfigOptionFrame(id: JsonRpcId, sessionId: string, configId: string, value: string): Frame {
@@ -75,7 +104,7 @@ export function methodNotFoundFrame(id: JsonRpcId): Frame {
   return { jsonrpc: "2.0", id, error: { code: ACP_METHOD_NOT_FOUND, message: "Method not found" } };
 }
 
-export type AcpReplyError = { code?: unknown; message?: unknown };
+export type AcpReplyError = { code?: unknown; message?: string; signInRequired?: boolean };
 
 /** Match only the CLI's targeted diagnostics; never surface child-authored error text. */
 export function sessionReadFailure(error: AcpReplyError, id: string): "missing" | "try-load" | undefined {
@@ -101,7 +130,14 @@ export function classifyFrame(frame: unknown): ClassifiedFrame {
     return isId(f.id) ? { kind: "request", id: f.id, method: f.method, params: f.params } : { kind: "invalid" };
   }
   if (isId(f.id) && ("result" in f || "error" in f)) {
-    const error = f.error && typeof f.error === "object" && !Array.isArray(f.error) ? f.error as AcpReplyError : undefined;
+    const raw = f.error && typeof f.error === "object" ? f.error as { code?: unknown; message?: unknown } : undefined;
+    const error: AcpReplyError | undefined = raw ? { code: raw.code } : undefined;
+    if (raw && error && typeof raw.message === "string") {
+      if (raw.code === -32603 && raw.message.startsWith("No browser is available here")) error.signInRequired = true;
+      // Only these bounded, targeted diagnostics can be examined by the restore path.
+      else if (raw.message.length <= 2048 && ((raw.code === -32002 && raw.message.startsWith("Session not found: "))
+        || (raw.code === -32603 && raw.message.startsWith("Failed to read session ")))) error.message = raw.message;
+    }
     return { kind: "response", id: f.id, ...(error ? { error } : { result: f.result }) };
   }
   return { kind: "invalid" };
@@ -248,17 +284,61 @@ export function acpUpdateToEvents(update: Record<string, unknown>): AdapterEvent
   return [];
 }
 
+function nonNegativeToken(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function mapAcpUsage(raw: unknown): OcxUsage | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const u = raw as Record<string, unknown>;
-  const input = typeof u.inputTokens === "number" && u.inputTokens >= 0 ? u.inputTokens : 0;
-  const output = typeof u.outputTokens === "number" && u.outputTokens >= 0 ? u.outputTokens : 0;
-  if (input === 0 && output === 0) return undefined;
-  return { inputTokens: input, outputTokens: output };
+  const input = nonNegativeToken(u.inputTokens);
+  const output = nonNegativeToken(u.outputTokens);
+  const cachedRead = nonNegativeToken(u.cachedReadTokens);
+  const cachedWrite = nonNegativeToken(u.cachedWriteTokens);
+  const thought = nonNegativeToken(u.thoughtTokens);
+  const inputTokens = input ?? 0;
+  const outputTokens = output ?? 0;
+  const hasPositive = inputTokens > 0 || outputTokens > 0
+    || (cachedRead ?? 0) > 0 || (cachedWrite ?? 0) > 0 || (thought ?? 0) > 0;
+  if (!hasPositive || !Number.isSafeInteger(inputTokens + outputTokens)) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedRead !== undefined ? { cachedInputTokens: cachedRead, cacheReadInputTokens: cachedRead } : {}),
+    ...(cachedWrite !== undefined ? { cacheCreationInputTokens: cachedWrite } : {}),
+    ...(thought !== undefined ? { reasoningOutputTokens: thought } : {}),
+  };
+}
+
+/** Sum measured sends, not absolute context sizes. Optional counters remain absent if neither send reports them. */
+export function addAcpMeasuredUsage(previous: OcxUsage | undefined, next: OcxUsage): OcxUsage {
+  if (!previous) return next;
+  const total: OcxUsage = {
+    inputTokens: previous.inputTokens + next.inputTokens,
+    outputTokens: previous.outputTokens + next.outputTokens,
+  };
+  for (const field of ["cachedInputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "reasoningOutputTokens"] as const) {
+    if (previous[field] !== undefined || next[field] !== undefined) total[field] = (previous[field] ?? 0) + (next[field] ?? 0);
+  }
+  return total;
+}
+
+/** Extract mid-turn token or context-size accounting from an ACP `usage_update` notification. */
+export function mapAcpUsageUpdate(update: Record<string, unknown>, current?: OcxUsage): OcxUsage | undefined {
+  if (update.sessionUpdate !== "usage_update") return undefined;
+  const mapped = mapAcpUsage(update.usage);
+  const used = nonNegativeToken(update.used);
+  if (mapped) {
+    return used !== undefined && used > 0 ? { ...mapped, contextTotalTokens: used } : mapped;
+  }
+  if (used !== undefined && used > 0) {
+    return current ? { ...current, contextTotalTokens: used } : { inputTokens: used, outputTokens: 0, contextTotalTokens: used };
+  }
+  return undefined;
 }
 
 export type AcpFailureCode =
-  | "agy_acp_turn_limit" | "agy_acp_cancelled" | "agy_acp_protocol" | "agy_login_required"
+  | "agy_acp_turn_limit" | "agy_acp_cancelled" | "agy_acp_protocol" | "agy_login_required" | "agy_acp_harness_failed"
   | "agy_acp_model_unproven" | "agy_acp_model_switched" | "agy_acp_unsupported_selection" | "agy_acp_unavailable";
 
 export type AcpTerminal =

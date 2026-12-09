@@ -17,13 +17,18 @@
  */
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig, OcxUsage } from "../../types";
 import type { IncomingMeta, ProviderAdapter } from "../base";
-import { agyChildEnv } from "./env";
+import { agyAcpNetworkEnv, agyAcpProbeEnv, InvalidProviderEgressError } from "./env";
+import { createHarnessFailureScanner } from "./stderr";
+import { AcpInvalidArgumentGate } from "./error-envelope";
+import { AGY_ACP_QUOTA_EXHAUSTED_CODE, AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, AcpQuotaBannerGate } from "./quota-banner";
 import { getConfigDir } from "../../config/paths";
 import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import {
   ACP_AUTH_REQUIRED, MAX_ACP_LINE_BYTES, MAX_ACP_TOTAL_BYTES, acpSystemText, acpTerminal, acpUpdateToEvents,
-  acpPromptBlocks, AcpPromptTooLarge, UnsupportedAcpMedia, classifyFrame, initializeFrame, mapAcpUsage, methodNotFoundFrame, permissionCancelledFrame, type AcpPromptBlock,
-  sessionCancelFrame, sessionNewFrame, sessionPromptFrame, sessionReadFailure, setConfigOptionFrame, type AcpFailureCode, type AcpReplyError, type JsonRpcId,
+  acpPromptBlocks, AcpPromptTooLarge, UnsupportedAcpMedia, addAcpMeasuredUsage, classifyFrame, initializeFrame, mapAcpUsage, mapAcpUsageUpdate,
+  methodNotFoundFrame, permissionCancelledFrame, type AcpPromptBlock,
+  sessionCancelFrame, sessionNewFrame, sessionPromptFrame, sessionResumeFrame, sessionReadFailure, setConfigOptionFrame, detectAcpSystemPromptMode,
+  type AcpFailureCode, type AcpReplyError, type AcpSystemPromptMode, type JsonRpcId,
 } from "./acp";
 import {
   currentSelection, effortLabels, findSelector, matchValue, parseConfigOptions, proveModel,
@@ -54,6 +59,7 @@ type ErrorEvent = Extract<AdapterEvent, { type: "error" }>;
 
 const LOGIN_MESSAGE = "Antigravity CLI is not signed in. Run `agy acp --login` (or `agy`) and sign in.";
 const FAILURE_MESSAGES: Record<Exclude<AcpFailureCode, "agy_login_required">, string> = {
+  agy_acp_harness_failed: "The Antigravity CLI lost its agent process during the turn.",
   agy_acp_turn_limit: "The Antigravity CLI stopped at its turn request limit before finishing the answer.",
   agy_acp_cancelled: "The Antigravity CLI cancelled the turn (for example after a refused permission request).",
   agy_acp_protocol: "The Antigravity CLI ended the turn without a valid ACP answer.",
@@ -121,7 +127,7 @@ async function runVersion(
   try {
     workspace = await makeWorkspace();
     if (signal?.aborted || readAgyExecutable(binary)?.identity !== executable.identity) throw new Error("Version probe cancelled before spawn");
-    const probe = spawnChild(executable.path, ["--version"], { cwd: workspace.dir, env: agyChildEnv(workspace.tmp) });
+    const probe = spawnChild(executable.path, ["--version"], { cwd: workspace.dir, env: agyAcpProbeEnv(workspace) });
     child = probe;
     let out: string | undefined = "";
     const exitCode = await new Promise<number | null | undefined>(resolve => {
@@ -411,9 +417,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     }
     let child: AgyAcpChild;
     try {
-      child = spawnChild(turn.binary, [...AGY_ACP_ARGS, ...profile.args], { cwd: workspace.dir, env: { ...agyChildEnv(workspace.tmp), ...profile.env } });
-    } catch {
+      child = spawnChild(turn.binary, [...AGY_ACP_ARGS, ...profile.args], { cwd: workspace.dir, env: { ...agyAcpNetworkEnv(workspace, provider), ...profile.env } });
+    } catch (err) {
       await cleanup(workspace);
+      if (err instanceof InvalidProviderEgressError) {
+        emit(invalidRequest("agy_acp_invalid_proxy", "The Antigravity ACP provider has an invalid proxy or noProxy setting."));
+        return;
+      }
       emit(failure("agy_acp_unavailable", AGY_INSTALL_HINT));
       return;
     }
@@ -430,7 +440,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let canLoad = false;
     let answer = "";
     let resumeConfig: unknown;
-    let systemOnSession = false;
+    let systemPromptMode: AcpSystemPromptMode | undefined;
     let allowsImage = false;
     let descriptionAbort: AbortController | undefined;
     let state: AcpConfigOption[] = [];
@@ -460,6 +470,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let buffer = "";
     let totalBytes = 0;
     const output = new AcpTurnOutput(emitOutput);
+    const quotaBanner = new AcpQuotaBannerGate(text => output.push("text_delta", text));
+    const invalidEnvelope = new AcpInvalidArgumentGate(text => quotaBanner.pushText(text));
     let resolveTurn!: () => void;
     let rejectTurn!: (error: unknown) => void;
     const finished = new Promise<void>((resolve, reject) => { resolveTurn = resolve; rejectTurn = reject; });
@@ -498,6 +510,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       try { stdout?.destroy(); } catch { /* already closed */ }
       void reaped.finally(() => {
         if (!aborted && !incoming.abortSignal?.aborted && terminal) {
+          invalidEnvelope.flush();
+          quotaBanner.flush();
           output.flush();
         }
       }).then(() => {
@@ -610,8 +624,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     }
 
     function currentPrompt(): AcpPromptBlock[] {
-      const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemOnSession,
-        resumeId || !systemOnSession ? tools.instruction : undefined, !!resumeId || !!summary || rotation || !!history,
+      const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemPromptMode,
+        resumeId || !systemPromptMode ? tools.instruction : undefined, !!resumeId || !!summary || rotation || !!history,
         summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined);
       if (!allowsImage && prompt.some(block => block.type === "image")) throw new UnsupportedAcpMedia("This ACP session did not advertise image input.");
       return prompt;
@@ -687,13 +701,12 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         return finish(sessionFailure("agy_acp_session_store", "The ACP session could not be reserved. No session was created."));
       }
       const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
-      request("session/new", id => sessionNewFrame(id, workspace.dir, systemOnSession ? system : undefined, tools.servers));
+      request("session/new", id => sessionNewFrame(id, workspace.dir, systemPromptMode ? system : undefined, tools.servers, systemPromptMode, turn.version));
     }
 
     function readSession(method: SessionRead): void {
       resumeConfig = undefined;
-      request(method, id => ({ jsonrpc: "2.0", id, method,
-        params: { sessionId: resumeId, cwd: workspace.dir, mcpServers: tools.servers } }));
+      request(method, id => sessionResumeFrame(id, resumeId!, workspace.dir, tools.servers, turn.version, method));
     }
 
     function rebuildMissingSession(): boolean {
@@ -748,9 +761,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       finish(sessionFailure("agy_acp_session_resume_failed", "This Antigravity CLI does not support resuming or loading the stored session."));
     }
 
+    function finalPromptUsage(): OcxUsage | undefined {
+      return history && usage && importedUsage && allImportUsageReported ? addAcpMeasuredUsage(importedUsage, usage) : usage;
+    }
+
     function onReply(kind: Pending, result: unknown, error: AcpReplyError | undefined): void {
       if (error) {
-        if (error.code === ACP_AUTH_REQUIRED) return fail("agy_login_required");
+        if (error.code === ACP_AUTH_REQUIRED || error.signInRequired) return fail("agy_login_required");
         if (kind === "session/resume" || kind === "session/load") {
           const why = resumeId ? sessionReadFailure(error, resumeId) : undefined;
           if (kind === "session/resume" && canLoad && why) return readSession("session/load");
@@ -765,10 +782,9 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         if (r.protocolVersion !== 1) return fail("agy_acp_protocol", "initialize: unsupported protocol version");
         const caps = r.agentCapabilities as { loadSession?: unknown; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { systemPrompt?: unknown; resume?: unknown } } | undefined;
         allowsImage = caps?.promptCapabilities?.image === true;
-        const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
-        systemOnSession = !!system && !!caps?.sessionCapabilities?.systemPrompt && typeof caps.sessionCapabilities.systemPrompt === "object";
+        systemPromptMode = detectAcpSystemPromptMode(caps);
         const resume = caps?.sessionCapabilities?.resume;
-        canResume = !!resume && typeof resume === "object" && !Array.isArray(resume);
+        canResume = resume === true || (!!resume && typeof resume === "object" && !Array.isArray(resume));
         canLoad = caps?.loadSession === true;
         if (history && !canResume) return finish(historyRejected());
         if (history?.hasImages && !allowsImage) return finish(invalidRequest("agy_acp_history_unsupported",
@@ -850,8 +866,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         lastImportUsage = contextUsage.used;
         const measured = mapAcpUsage(r.usage);
         if (!measured) allImportUsageReported = false;
-        else importedUsage = { inputTokens: (importedUsage?.inputTokens ?? 0) + measured.inputTokens,
-          outputTokens: (importedUsage?.outputTokens ?? 0) + measured.outputTokens };
+        else importedUsage = addAcpMeasuredUsage(importedUsage, measured);
         historyIndex++;
         historyInFlight = false;
         prompting = false;
@@ -861,9 +876,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       }
       // prompt
       usage = mapAcpUsage(r.usage) ?? usage;
-      if (history && usage && importedUsage && allImportUsageReported) {
-        usage = { inputTokens: usage.inputTokens + importedUsage.inputTokens, outputTokens: usage.outputTokens + importedUsage.outputTokens };
-      }
+      const finalUsage = finalPromptUsage();
       const terminal = acpTerminal(r.stopReason, incoming.abortSignal?.aborted === true);
       if (terminal.kind === "aborted") return finish(undefined, true);
       if (terminal.kind === "error") {
@@ -875,13 +888,18 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         return finish(failure(terminal.code), false, undefined,
           terminal.code === "agy_acp_turn_limit" || terminal.code === "agy_acp_cancelled");
       }
-      if (terminal.kind === "refusal") return finish({ type: "incomplete", reason: "content_filter", retryable: false, usage }, false, undefined, true);
+      if (terminal.kind === "refusal") return finish({ type: "incomplete", reason: "content_filter", retryable: false, usage: finalUsage }, false, undefined, true);
       if (pendingTool) {
-        deferredPromptOutcome = { kind: "done", stopReason: terminal.stopReason, usage };
+        deferredPromptOutcome = { kind: "done", stopReason: terminal.stopReason, usage: finalUsage };
         return; // The captured call settles after this batch of frames.
       }
+      if (!terminal.stopReason) {
+        if (invalidEnvelope.finish()) return finish(invalidRequest("agy_acp_upstream_invalid_argument", "Antigravity CLI (ACP) reported an invalid upstream request."), false, undefined, true);
+        if (quotaBanner.finishAsQuotaExhausted()) return finish({ type: "error", status: 429, errorType: "rate_limit_error",
+          code: AGY_ACP_QUOTA_EXHAUSTED_CODE, message: AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, retryable: false }, false, undefined, true);
+      }
       if (tools.required) return finish(failure("agy_acp_protocol", "required client tool was not called"), false, undefined, true);
-      finish({ type: "done", ...(usage ? { usage } : {}), ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}) });
+      finish({ type: "done", ...(finalUsage ? { usage: finalUsage } : {}), ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}) });
     }
 
     function schedulePendingToolSettle(): void {
@@ -892,7 +910,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         if (settled || incoming.abortSignal?.aborted) return;
         if (pendingTool) {
           if (!checkSelectedModel() || !checkSelectedThinking()) return;
-          finish({ type: "done", stopReason: "tool_use", endTurn: false, usage });
+          finish({ type: "done", stopReason: "tool_use", endTurn: false, usage: finalPromptUsage() });
           return;
         }
         const deferred = deferredPromptOutcome;
@@ -925,6 +943,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         permissionCancelledCalls.add(captured.id);
       }
       if (pendingTool) return true;
+      invalidEnvelope.flush();
+      quotaBanner.onNonTextActivity();
       pendingTool = captured;
       schedulePendingToolSettle();
       return true;
@@ -991,14 +1011,30 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         emit({ type: "heartbeat" });
         return;
       }
-      if ((kind === "tool_call" || kind === "tool_call_update")
-        && captureClientCall(update)) return;
+      if (kind === "usage_update") {
+        // Do not add an absolute context size to the measured sends in a segmented import.
+        usage = (history ? mapAcpUsage(update.usage) : mapAcpUsageUpdate(update, usage)) ?? usage;
+        emit({ type: "heartbeat" });
+        return;
+      }
+      if (kind === "tool_call" || kind === "tool_call_update") {
+        invalidEnvelope.flush();
+        quotaBanner.onNonTextActivity();
+        if (captureClientCall(update)) return;
+      }
       for (const event of acpUpdateToEvents(update)) {
         if (event.type !== "text_delta" && event.type !== "thinking_delta") {
           emit(event);
           continue;
         }
-        if (!output.push(event.type, event.type === "text_delta" ? event.text : event.thinking)) emit({ type: "heartbeat" });
+        // Pi never receives summary reasoning; only its visible checkpoint text can disprove a bare error.
+        if (!summary && event.type === "thinking_delta") {
+          invalidEnvelope.flush();
+          quotaBanner.onNonTextActivity();
+        }
+        const forwarded = event.type === "text_delta" ? invalidEnvelope.pushText(event.text)
+          : output.push(event.type, event.thinking);
+        if (!forwarded) emit({ type: "heartbeat" });
       }
     }
 
@@ -1035,8 +1071,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     });
     if (!stdin || !stdout || !stderr) return finished; // Bun can report spawn errors asynchronously.
     stdin.on("error", () => {});
-    // stderr is drained so the child never blocks, and discarded: it may echo prompt text.
-    stderr.on("data", () => {});
+    // Recognize fixed harness failures, but do not retain or forward stderr.
+    stderr.on("data", createHarnessFailureScanner(() => fail("agy_acp_harness_failed")));
     stdout.setEncoding("utf8");
     stdout.on("data", (chunk: string) => {
       if (settled) return;

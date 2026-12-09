@@ -246,7 +246,8 @@ if the caller sends none, OpenCodex does not invent one. Additional caller metad
 with `forwardClientHeaders`; provider `headers` win for this option, and credential or transport-owned
 names are refused. Canonical ChatGPT forward auth retains its separate fixed header allowlist.
 Only `originator`, `x-client-request-id`, `x-codex-app-version`, `user-agent`,
-`x-codex-window-id`, and `x-codex-installation-id` are supported by `forwardClientHeaders`;
+`x-codex-window-id`, `x-codex-installation-id`, `session-id`, `session_id`, and `thread-id` are
+supported by `forwardClientHeaders`;
 arbitrary names and wildcard prefixes are rejected on load/write and ignored at runtime.
 
 For a custom gateway that requires original Codex client metadata (for example, a sub2api
@@ -488,6 +489,11 @@ a JEV combo's `decisionProvider` (see [Combos](/guides/combos/)).
   A summary that attempts a tool call fails without publishing a function call or replacing
   history. A successful summary returns exactly one compaction item. With image-context recovery off, requests
   continue to use the existing image normalization and single tighter-image retry after HTTP 413.
+- `anthropicStableImageHistory: true` keeps earlier image history byte-identical while a
+  conversation grows past Anthropic's image limits, so the prompt cache is not rewritten on every
+  turn. Past 100 images, the oldest are replaced with text in blocks of 20; past the image byte
+  budget, older images are shrunk until the total is at 80% of the budget. Off by default; without it
+  each new image past a limit changes one older image.
 - `anthropicImageContextRecovery: true` enables one recovery after an upstream image-context HTTP 413.
   The proxy summarizes an older complete part of the conversation with tools and reasoning disabled,
   then makes one smaller resend that retains the newest image and the current turn. The billable
@@ -1140,7 +1146,7 @@ The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (includ
 - OpenCodex saves the returned ID before sending any prompt, in a private SQLite database under `OPENCODEX_HOME`. The binding has no expiry. Subsequent messages and matching tool results normally only send new content, via `session/resume`. If the CLI reports a session read failure and offers `session/load`, OpenCodex attempts to load the same ID without resending history.
 - If the CLI explicitly reports that the saved session no longer exists, an eligible interactive request with verified history and one new user message can automatically rebuild the session using the same history import rules and quota. The client keeps its current thread ID and needs no new header or confirmation. OpenCodex updates the binding only after the archive and user turn succeed. If the CLI acknowledged creating a candidate but setup stops before any prompt is sent, a later eligible request can try again. Incompatible history, ambiguous restore errors and uncertain sends do not authorize a replacement. Legacy keyed bindings made with a process-local owner cannot be recovered after upgrade: the previous process’s ownership salt was never saved.
 - Inline images in new user messages and tool results go directly to `agy` if the CLI advertises image support. Otherwise a configured vision helper may describe only the images in the outgoing prompt. If no complete descriptions are available, OpenCodex refuses the turn rather than omitting the images. The saved cursor checks the original image content in both cases, so a restart does not need a cached description. If a session created by an older build stored the description in its cursor, replay the exact earlier description in that historical message. The saved hash cannot recover missing descriptions.
-- OpenCodex supports Pi's text-only summary requests over `POST /v1/responses`. The selected model produces summary text in a separate ACP session without a chat binding. The next ordinary turn can replace the underlying ACP session only if it arrives with the existing chat ID, the returned summary text, and verified retained messages from the original chat. It sends the compacted context as the first prompt. The old binding remains in place until that prompt succeeds. A failed or uncertain attempt cannot create another replacement for the same conversation state. OpenCodex neither calls agy's `/compact` command nor deletes prior agy sessions. Other client formats are not inferred from free-text prompts.
+- OpenCodex supports Pi's text-only summary requests over `POST /v1/responses`. The selected model produces summary text in a separate ACP session without a chat binding. A recognized upstream quota or request error fails the summary turn instead of producing a checkpoint. The next ordinary turn can replace the underlying ACP session only if it arrives with the existing chat ID, the returned summary text, and verified retained messages from the original chat. It sends the compacted context as the first prompt. The old binding remains in place until that prompt succeeds. A failed or uncertain attempt cannot create another replacement for the same conversation state. OpenCodex neither calls agy's `/compact` command nor deletes prior agy sessions. Other client formats are not inferred from free-text prompts.
 - Switching an existing chat to ACP imports compatible history by default when the client selects the ACP provider explicitly and sends a stable thread ID, the full history, and a new user message. To turn this off, set `OPENCODEX_AGY_IMPORT_HISTORY=0` in the OpenCodex server environment. OpenCodex sends the archived text and completed tool exchanges in order as data, excluding provider-private reasoning. For Responses clients such as Pi, this includes original inline images in earlier user messages and tool results when the CLI advertises image support. It supports up to ten history prompts, each with up to 144,000 UTF-8 bytes of archive text, plus the current user prompt. The archive allows up to 64 inline images, with a limit of 4 MiB of base64 per image and 6 MiB in total. Remote image URLs, file references, other unsupported attachments, and unresolved tool calls are refused. If an acknowledgement is missing or the active context is exhausted, OpenCodex stops without silently trimming the archive. Import prompts use Antigravity quota, and their acknowledgements are not shown to the client. A partial import is not automatically replayed. Subsequent turns use the original conversation and send only new content.
 - When switching a Pi chat that has no ACP binding yet, OpenCodex can import Pi's leading compaction summary as archived user text, followed by every compatible message Pi still sends. If only the summary remains, it can be imported before a new user message. OpenCodex cannot recover messages Pi no longer sends.
 - Ordinary ACP prompt text has a local budget of 180,000 UTF-8 bytes. Standalone summaries and verified post-compaction first prompts have a separate 2 MiB text budget and fail locally rather than omit history. The CLI also applies its own limits. An imported summary alone cannot authorize replacing an existing ACP session.
@@ -1148,10 +1154,18 @@ The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (includ
   errors carry fixed text: the CLI's stderr and its error messages are never returned.
 - OpenCodex scans answer and reasoning text for supported credential patterns, including values split across ACP frames.
   For quoted JSON OAuth fields, whitespace and line breaks around the colon can also span frames.
-- Each turn starts in a fresh, empty private workspace containing only its own empty temp directory.
+- Each turn starts in a fresh, empty private workspace and runs its own CLI child. Cleanup keeps the workspace if process-tree exit cannot be confirmed.
   On POSIX, cleanup confirms that the CLI's process group is gone before removing the workspace.
   A descendant that deliberately leaves the group is outside that check. Removing the workspace exposes no
   pre-existing user files.
+- Offline `agy --version` probes use only the minimal scoped environment allowlist. Networked `agy acp --sandbox`
+  subprocesses (turns and explicit connection tests) inherit host proxy and CA trust variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `AGY_CA_CERT`, `NODE_EXTRA_CA_CERTS`) with loopback bypass (forwarded without
+  provider-egress validation) or apply the provider row's validated `proxy`/`noProxy` override (see
+  [provider proxy settings](/reference/configuration/providers/)). Malformed provider `proxy`/`noProxy` settings prevent
+  launching the networked ACP subprocess (the offline version probe may already have run): inference turns fail with
+  fixed HTTP `400 agy_acp_invalid_proxy` without exposing URLs or credentials. The explicit connection test can query
+  the live selector, but ordinary catalog refreshes use the configured models and do not start `agy`.
 - `end_turn` completes; `max_tokens` truncates the answer. A `refusal` ends a Responses stream with `response.failed` and `invalid_prompt` so Codex stops retrying.
   `max_turn_requests`, an unrequested `cancelled` and an unknown stop reason fail the turn.
 - Refuses subagent, spawned-thread, Codex memory and automatic compaction turns, combo members and combo decision calls, and

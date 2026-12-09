@@ -997,7 +997,8 @@ describe("agy acp turn", () => {
     }
     expect(methods(h)).toEqual(["initialize", "session/new", "session/prompt"]);
     expect(h.sent[0]!.params).toMatchObject({ protocolVersion: 1, clientCapabilities: {} });
-    expect(h.sent[1]!.params).toEqual({ cwd: "/tmp/ocx-agy-acp-test", mcpServers: [] });
+    expect(h.sent[1]!.params).toEqual({ cwd: "/tmp/ocx-agy-acp-test", mcpServers: [],
+      _meta: { antigravity: { disabledTools: ["schedule"] } } });
     // Safe thinking text precedes the answer, and the pending suffix flushes before done.
     expect(h.events).toEqual([
       { type: "thinking_delta", thinking: "thinking" },
@@ -1020,7 +1021,7 @@ describe("agy acp turn", () => {
     expect(env.https_proxy).toBe("http://localhost:8801");
     expect(env.HTTPS_PROXY).toBeUndefined();
     expect(env.HTTP_PROXY).toBe(env.ALL_PROXY);
-    expect(env.no_proxy).toBe("localhost,.example.org");
+    expect(env.no_proxy).toBe("localhost,.example.org,127.0.0.1,::1");
     expect(env.OPENCODEX_ADMIN_AUTH_TOKEN).toBeUndefined();
     const direct = agyChildEnv(undefined, {});
     expect(direct.HTTPS_PROXY).toBeUndefined(); expect(direct.HTTP_PROXY).toBeUndefined();
@@ -1038,7 +1039,7 @@ describe("agy acp turn", () => {
       const h = await run(script());
       expect(terminal(h)).toMatchObject([{ type: "done" }]);
       expect(h.env.HTTPS_PROXY).toBe(proxy);
-      expect(h.env.NO_PROXY).toBe("localhost,.example.org");
+      expect(h.env.NO_PROXY).toBe("localhost,.example.org,127.0.0.1,::1");
     } finally {
       for (const key of keys) delete process.env[key];
       keys.forEach((key, i) => { if (saved[i] !== undefined) process.env[key] = saved[i]; });
@@ -1571,7 +1572,9 @@ describe("host tools and multimodal replay", () => {
           api.notify({ sessionUpdate: "usage_update", used: ++chunks * 35_000, size: 1_048_576 }, "replacement");
         } else if (mode === "uncertain new prompt") { api.exit(1); return true; }
         api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: archive ? "OCX_HISTORY_RECEIVED" : "replacement answer" } }, "replacement");
-        api.reply(frame.id, { stopReason: "end_turn" });
+        api.reply(frame.id, { stopReason: "end_turn", usage: archive
+          ? { inputTokens: 1000, outputTokens: 25, cachedReadTokens: 300, cachedWriteTokens: 17, thoughtTokens: 2 }
+          : { inputTokens: 700, outputTokens: 70, cachedReadTokens: 200, cachedWriteTokens: 5, thoughtTokens: 20 } });
       } else return;
       return true;
     });
@@ -1620,7 +1623,8 @@ describe("host tools and multimodal replay", () => {
         expect(prompts[1]!.params.prompt[0].text).toContain("archive end");
         expect(prompts[2]!.params.prompt).toEqual([{ type: "text", text: "[System]\nbe brief\n\n[User]\ncurrent question"
           + (mode === "projected current image" ? "\nfixture image description" : "") }]);
-        expect(terminal(result)).toMatchObject([{ type: "done" }]);
+        expect(terminal(result)).toMatchObject([{ type: "done", usage: { inputTokens: 2700, outputTokens: 120,
+          cachedInputTokens: 800, cacheReadInputTokens: 800, cacheCreationInputTokens: 39, reasoningOutputTokens: 24 } }]);
         request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "replacement answer" }], timestamp: 3 },
           { role: "user", content: "next after recovery", timestamp: 4 });
         const next = await run(agent, opts); // New adapter and SQLite connection.
@@ -1640,6 +1644,18 @@ describe("host tools and multimodal replay", () => {
       expect(funded).toEqual([]);
       expect(errorCode(result)).toBe(mode === "load auth" ? "agy_login_required" : "agy_acp_session_resume_failed");
     }
+  });
+
+  test("a captured tool turn retains live usage without a final prompt reply", async () => {
+    const result = await run(script((frame, api) => {
+      if (frame.method !== "session/prompt") return;
+      api.notify({ sessionUpdate: "usage_update", used: 1000, usage: { inputTokens: 90, outputTokens: 10, cachedReadTokens: 40 } });
+      api.notify({ sessionUpdate: "tool_call", ...call });
+      return true;
+    }), { parsed: withTool(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
+    expect(terminal(result)).toMatchObject([{ type: "done", stopReason: "tool_use", usage: {
+      inputTokens: 90, outputTokens: 10, cachedInputTokens: 40, contextTotalTokens: 1000,
+    } }]);
   });
 
   test("does not infer creation from a one-message request", async () => {
