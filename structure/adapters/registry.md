@@ -23,6 +23,8 @@ destination identity for it; it adds no adapter factory.
 
 `src/server/adapter-resolve.ts` may resolve a provider/model onto an adapter id, but it does not maintain a second adapter factory inventory. The selected persisted/configured adapter id remains an untrusted string until the registry lookup succeeds. Unknown ids fail with the existing `Unknown adapter: <id>` error instead of widening configuration types around a closed compile-time union.
 
+The session core in `src/adapters/muse-cli/` is an unregistered prototype. Its private stdio driver consumes an injected wire with a separately verified host policy; no server route starts Muse or accesses its login. The core checks the serialized MSP frame size, binds confirmed turns by caller, account, route and thread, and persists the command and payload proof before dispatch. An identical retry of an uncertain answering turn can only read back the exact completed command with the full folded history. It submits no new inference. Archive and summary attempts never use that readback path. A verified Pi summary may authorize an atomic replacement of the native session after the new turn succeeds. Verified historical images are attached to the answering frame as well as the archive because the CLI can retain the historical text without carrying its image data to the next provider request. The prototype does not invoke `session/compact`, and neither existing Muse route uses it.
+
 ## Semantic inheritance is not constructor inheritance
 
 Some adapters share another adapter's routed-tool semantics while retaining independent runtime construction:

@@ -479,6 +479,7 @@
   "agy-acp-protocol.test.ts": "adapters",
   "agy-acp-policy.test.ts": "adapters",
   "agy-acp-session-resume.test.ts": "adapters",
+  "run-muse-cli-session.test.ts": "adapters",
   "agy-acp-config.test.ts": "config",
   "agy-acp-principal.test.ts": "server",
   "server-agy-acp.test.ts": "server",
