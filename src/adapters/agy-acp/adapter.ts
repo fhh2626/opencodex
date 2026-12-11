@@ -43,7 +43,7 @@ import { durableAgyAcpPrincipal, validAgyAcpPrincipalSeed } from "./principal";
 import { takeAgyFirstTurn } from "./first-turn";
 import { AGY_IMPORT_ACK, AgyHistoryImportError, agyHistoryChunkPrompt, prepareAgyHistoryImport, takeAgyHistoryImport, type AgyHistoryImport } from "./history-import";
 import { AcpTurnOutput } from "./output-redaction";
-import { stageClientTools } from "./client-tools";
+import { CLIENT_TOOL_RESTRICTION, NO_CLIENT_TOOL_INSTRUCTION, stageClientTools } from "./client-tools";
 import { agyAcpPolicyRefusal } from "./policy";
 
 /** Identity only: the transport is stdio. Never fetched. */
@@ -240,8 +240,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
       if (summary) {
         // Check the wrapped text before reserving or opening a summary session.
-        // Budget for the system prompt even if the CLI can carry it separately.
-        try { acpPromptBlocks(parsed, true, undefined, true, MAX_SUMMARY_PROMPT_BYTES); } catch (error) {
+        // Budget for the system prompt even if the CLI carries it separately. Summaries cannot stage tools.
+        try { acpPromptBlocks(parsed, true, NO_CLIENT_TOOL_INSTRUCTION, true, MAX_SUMMARY_PROMPT_BYTES); } catch (error) {
           if (!(error instanceof AcpPromptTooLarge)) throw error;
           emit(summaryContextExceeded());
           return;
@@ -439,6 +439,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let canResume = false;
     let canLoad = false;
     let answer = "";
+    let nativeReadPermissionCancelled = false;
     let resumeConfig: unknown;
     let systemPromptMode: AcpSystemPromptMode | undefined;
     let allowsImage = false;
@@ -517,9 +518,24 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       }).then(() => {
         if (!aborted && !incoming.abortSignal?.aborted && terminal) {
           let result = terminal;
-          if (summary && terminal.type === "done") {
+          const nativeReadDenied = nativeReadPermissionCancelled && !answer.trim() && ((terminal.type === "done" && !terminal.stopReason)
+            || (terminal.type === "error" && terminal.code === "agy_acp_cancelled"));
+          if (nativeReadDenied) {
+            const measured = ("usage" in terminal ? terminal.usage : undefined) ?? finalPromptUsage();
+            result = { type: "error", status: 502, errorType: "upstream_error", retryable: false,
+              code: "agy_acp_native_read_denied", ...(measured ? { usage: measured } : {}),
+              message: "Antigravity requested a native file read and stopped after permission was declined. "
+                + (tools.hasHostRead ? 'Retry using the client read tool on the "opencodex" MCP server.'
+                  : "No client read tool is available for this turn.") };
+            acknowledgedFailure = true;
+          } else if (terminal.type === "done" && terminal.stopReason !== "tool_use" && tools.required) {
+            // Preserve the missing-tool failure and its original session settlement policy.
+            result = terminal = failure("agy_acp_protocol", "required client tool was not called");
+            acknowledgedFailure = true;
+          }
+          if (summary && result.type === "done") {
             const text = answer.trim();
-            if (!text || Buffer.byteLength(text) > MAX_SUMMARY_TEXT_BYTES || terminal.stopReason === "max_tokens") {
+            if (!text || Buffer.byteLength(text) > MAX_SUMMARY_TEXT_BYTES || result.stopReason === "max_tokens") {
               result = failure("agy_acp_protocol", "the CLI did not return a complete text summary");
             } else {
               try {
@@ -530,7 +546,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
               }
             }
           } else if (!summary && (terminal.type === "done" || acknowledgedFailure) && sessionId
-            && (!rotationFrom || terminal.type === "done")) {
+            && (!rotationFrom || terminal.type === "done" || nativeReadDenied)) {
+            // A confirmed stop after our permission denial can commit the replacement without a successful answer.
             const tool = terminal.type === "done" && terminal.stopReason === "tool_use" ? pendingTool : undefined;
             const call = tool?.events.find(event => event.type === "tool_call_start");
             try {
@@ -625,7 +642,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
     function currentPrompt(): AcpPromptBlock[] {
       const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemPromptMode,
-        resumeId || !systemPromptMode ? tools.instruction : undefined, !!resumeId || !!summary || rotation || !!history,
+        tools.instruction, !!resumeId || !!summary || rotation || !!history,
         summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined);
       if (!allowsImage && prompt.some(block => block.type === "image")) throw new UnsupportedAcpMedia("This ACP session did not advertise image input.");
       return prompt;
@@ -700,7 +717,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       } catch {
         return finish(sessionFailure("agy_acp_session_store", "The ACP session could not be reserved. No session was created."));
       }
-      const system = [acpSystemText(parsed), tools.instruction].filter(Boolean).join("\n\n");
+      // The system prompt can survive session/resume; keep changing catalogs in session/prompt.
+      const system = [acpSystemText(parsed), CLIENT_TOOL_RESTRICTION].filter(Boolean).join("\n\n");
       request("session/new", id => sessionNewFrame(id, workspace.dir, systemPromptMode ? system : undefined, tools.servers, systemPromptMode, turn.version));
     }
 
@@ -898,7 +916,6 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         if (quotaBanner.finishAsQuotaExhausted()) return finish({ type: "error", status: 429, errorType: "rate_limit_error",
           code: AGY_ACP_QUOTA_EXHAUSTED_CODE, message: AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, retryable: false }, false, undefined, true);
       }
-      if (tools.required) return finish(failure("agy_acp_protocol", "required client tool was not called"), false, undefined, true);
       finish({ type: "done", ...(finalUsage ? { usage: finalUsage } : {}), ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}) });
     }
 
@@ -917,7 +934,6 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         deferredPromptOutcome = undefined;
         if (!deferred) return;
         if (deferred.kind === "cancelled") return finish(failure("agy_acp_cancelled"), false, undefined, true);
-        if (tools.required) return finish(failure("agy_acp_protocol", "required client tool was not called"), false, undefined, true);
         finish({ type: "done", ...(deferred.usage ? { usage: deferred.usage } : {}), ...(deferred.stopReason ? { stopReason: deferred.stopReason } : {}) });
       });
     }
@@ -961,7 +977,9 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           return finish(historyRejected());
         }
         if (frame.method === "session/request_permission" && sessionId && params?.sessionId === sessionId) {
-          captureClientCall(params.toolCall, true);
+          const call = params.toolCall as { name?: unknown } | undefined;
+          if (prompting && call?.name === "read_file") nativeReadPermissionCancelled = true;
+          captureClientCall(call, true);
         }
         return;
       }

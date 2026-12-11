@@ -1084,11 +1084,18 @@ describe("agy acp turn", () => {
 
   test("system text travels on session/new only when the CLI advertises it, never twice", async () => {
     const withCap = await run(script(undefined, { systemPrompt: true }));
-    expect(withCap.sent[1]!.params.systemPrompt).toEqual({ mode: "append", content: [{ type: "text", text: "be brief" }] });
-    expect(withCap.sent.find(f => f.method === "session/prompt")!.params.prompt[0].text).not.toContain("[System]");
+    expect(withCap.sent[1]!.params.systemPrompt).toEqual({ mode: "append", content: [{ type: "text",
+      text: expect.stringContaining("be brief\n\nDo not use the Antigravity CLI") }] });
+    expect(withCap.sent.find(f => f.method === "session/prompt")!.params.prompt).toEqual([
+      { type: "text", text: expect.stringContaining("No client tools are available for this turn.") },
+      { type: "text", text: "[User]\nhi there" },
+    ]);
     const without = await run(script());
     expect(without.sent[1]!.params.systemPrompt).toBeUndefined();
-    expect(without.sent.find(f => f.method === "session/prompt")!.params.prompt[0].text).toContain("[System]\nbe brief");
+    expect(without.sent.find(f => f.method === "session/prompt")!.params.prompt).toEqual([
+      { type: "text", text: expect.stringContaining("No client tools are available for this turn.") },
+      { type: "text", text: "[System]\nbe brief\n\n[User]\nhi there" },
+    ]);
   });
 
   test("a different requested Gemini model is set first, acknowledged, then exactly one prompt", async () => {
@@ -1467,6 +1474,7 @@ describe("host tools and multimodal replay", () => {
     expect(methods(result)).not.toContain("session/new");
     expect(methods(result).includes("session/resume")).toBe(!edited);
     if (!edited) expect(result.sent.find(f => f.method === "session/prompt")!.params.prompt).toEqual([
+      { type: "text", text: expect.stringContaining("No client tools are available for this turn.") },
       { type: "text", text: "[User]\nlimit the scope\n\n[User]\ncontinue" },
     ]);
   });
@@ -1518,8 +1526,8 @@ describe("host tools and multimodal replay", () => {
     if (["continue", "config notification"].includes(mode)) {
       expect(terminal(second)).toMatchObject([{ type: "done" }]);
       expect(prompts).toHaveLength(1);
-      expect(prompts[0]!.params.prompt[0].text).toContain("[User]\nnext");
-      expect(prompts[0]!.params.prompt[0].text).not.toContain("hi there");
+      expect(prompts[0]!.params.prompt.at(-1)?.text).toContain("[User]\nnext");
+      expect(prompts[0]!.params.prompt.at(-1)?.text).not.toContain("hi there");
       const repeat = await run(agent, { parsed: opts });
       expect(methods(repeat)).toEqual([]);
     } else {
@@ -1530,8 +1538,10 @@ describe("host tools and multimodal replay", () => {
     }
   });
 
-  test.each(["loaded", "wrong ID", "missing ID", "load ambiguous", "load auth", "wrong missing ID", "no admission", "rebuilt", "projected current image", "rejected candidate before send", "uncertain creation", "interrupted archive", "uncertain new prompt"])("bound automatic recovery: %s", async mode => {
+  test.each(["loaded", "wrong ID", "missing ID", "load ambiguous", "load auth", "wrong missing ID", "no admission", "rebuilt", "projected current image", "denied native read", "denied read then cancelled", "denied required read", "denied with required todo", "rejected candidate before send", "uncertain creation", "interrupted archive", "uncertain new prompt", "cancelled without denial"])("bound automatic recovery: %s", async mode => {
     const request = parsed({ _codexOwnThreadId: crypto.randomUUID() });
+    const requireTool = mode === "denied required read" || mode === "denied with required todo";
+    const deniedRead = mode === "denied native read" || mode === "denied read then cancelled" || requireTool;
     request.context.messages[0]!.content = "archive start " + "x".repeat(150_000) + " archive end";
     const agentCapabilities = { loadSession: true, sessionCapabilities: { resume: {} } };
     const first = await run(script((frame, api) => {
@@ -1571,6 +1581,14 @@ describe("host tools and multimodal replay", () => {
           if (mode === "interrupted archive") { api.exit(1); return true; }
           api.notify({ sessionUpdate: "usage_update", used: ++chunks * 35_000, size: 1_048_576 }, "replacement");
         } else if (mode === "uncertain new prompt") { api.exit(1); return true; }
+        if (!archive && (deniedRead || mode === "cancelled without denial") && frame.params.prompt.at(-1).text.includes("current question")) {
+          if (deniedRead) api.request(701, "session/request_permission", { sessionId: "replacement", toolCall: {
+            toolCallId: "native-read", name: "read_file", status: "pending", rawInput: { path: "/test/SKILL.md" },
+          } });
+          api.reply(frame.id, { stopReason: mode.includes("cancelled") ? "cancelled" : "end_turn",
+            usage: { inputTokens: 700, outputTokens: 70, thoughtTokens: 20 } });
+          return true;
+        }
         api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: archive ? "OCX_HISTORY_RECEIVED" : "replacement answer" } }, "replacement");
         api.reply(frame.id, { stopReason: "end_turn", usage: archive
           ? { inputTokens: 1000, outputTokens: 25, cachedReadTokens: 300, cachedWriteTokens: 17, thoughtTokens: 2 }
@@ -1580,7 +1598,10 @@ describe("host tools and multimodal replay", () => {
     });
     const funded: number[] = [];
     const sends: number[] = [];
+    if (deniedRead) request.context.tools = [{ ...tool, name: mode === "denied with required todo" ? "todo" : "read" }];
+    if (requireTool) request.options.toolChoice = "required";
     const opts = { parsed: request, admitHistory: mode !== "no admission",
+      ...(deniedRead ? { deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } } : {}),
       describeAgyPromptImages: mode !== "projected current image" ? undefined : async (prompt: OcxParsedRequest) => {
         expect(prompt.context.messages).toEqual(request.context.messages.slice(-1));
         return { ...prompt, context: { ...prompt.context, messages: [{ role: "user" as const, timestamp: 2,
@@ -1594,8 +1615,8 @@ describe("host tools and multimodal replay", () => {
     if (mode === "loaded") {
       expect(methods(result)).toEqual([...prefix, "session/prompt"]);
       expect(prompts[0]!.params.sessionId).toBe("s1");
-      expect(prompts[0]!.params.prompt[0].text).toContain("current question");
-      expect(prompts[0]!.params.prompt[0].text).not.toContain("archive start");
+      expect(prompts[0]!.params.prompt.at(-1)?.text).toContain("current question");
+      expect(prompts[0]!.params.prompt.at(-1)?.text).not.toContain("archive start");
       expect(JSON.stringify(result.events)).not.toContain("restored history must not stream");
       expect(sends).toEqual([1]);
       expect(funded).toEqual([]);
@@ -1612,28 +1633,41 @@ describe("host tools and multimodal replay", () => {
         expect(terminal(retry)).toMatchObject([{ type: "done" }]);
         expect(methods(retry)).toEqual([...prefix, "session/new", ...Array(3).fill("session/prompt")]);
       }
-    } else if (mode === "rebuilt" || mode === "projected current image" || mode === "interrupted archive" || mode === "uncertain new prompt") {
+    } else if (mode === "rebuilt" || mode === "projected current image" || deniedRead || mode === "interrupted archive" || mode === "uncertain new prompt" || mode === "cancelled without denial") {
       const promptCount = mode === "interrupted archive" ? 1 : 3;
       expect(methods(result)).toEqual([...prefix, "session/new", ...Array(promptCount).fill("session/prompt")]);
       expect(funded).toEqual([3]);
       expect(sends).toEqual([1, 2, 3].slice(0, promptCount));
       expect(prompts[0]!.params.prompt[0].text).toContain("archive start");
       expect(JSON.stringify(result.events)).not.toContain("OCX_HISTORY_RECEIVED");
-      if (mode === "rebuilt" || mode === "projected current image") {
+      if (mode === "rebuilt" || mode === "projected current image" || deniedRead) {
         expect(prompts[1]!.params.prompt[0].text).toContain("archive end");
-        expect(prompts[2]!.params.prompt).toEqual([{ type: "text", text: "[System]\nbe brief\n\n[User]\ncurrent question"
-          + (mode === "projected current image" ? "\nfixture image description" : "") }]);
-        expect(terminal(result)).toMatchObject([{ type: "done", usage: { inputTokens: 2700, outputTokens: 120,
-          cachedInputTokens: 800, cacheReadInputTokens: 800, cacheCreationInputTokens: 39, reasoningOutputTokens: 24 } }]);
-        request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "replacement answer" }], timestamp: 3 },
-          { role: "user", content: "next after recovery", timestamp: 4 });
+        const visiblePrompt = "[System]\nbe brief\n\n[User]\ncurrent question"
+          + (mode === "projected current image" ? "\nfixture image description" : "");
+        if (deniedRead) {
+          expect(prompts[2]!.params.prompt.at(-1)?.text).toBe(visiblePrompt);
+          expect(terminal(result)).toMatchObject([{ type: "error", code: "agy_acp_native_read_denied", retryable: false,
+            usage: { inputTokens: 2700, outputTokens: 120, reasoningOutputTokens: 24 } }]);
+        } else {
+          expect(prompts[2]!.params.prompt).toEqual([
+            { type: "text", text: expect.stringContaining("No client tools are available for this turn.") },
+            { type: "text", text: visiblePrompt },
+          ]);
+          expect(terminal(result)).toMatchObject([{ type: "done", usage: { inputTokens: 2700, outputTokens: 120,
+            cachedInputTokens: 800, cacheReadInputTokens: 800, cacheCreationInputTokens: 39, reasoningOutputTokens: 24 } }]);
+          request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "replacement answer" }], timestamp: 3 });
+        }
+        request.context.messages.push({ role: "user", content: "next after recovery", timestamp: 4 });
+        if (requireTool) request.options.toolChoice = "auto";
         const next = await run(agent, opts); // New adapter and SQLite connection.
         expect(methods(next)).toEqual(["initialize", "session/resume", "session/prompt"]);
         expect(next.sent[1]!.params.sessionId).toBe("replacement");
-        expect(next.sent[2]!.params.prompt[0].text).toContain("next after recovery");
-        expect(next.sent[2]!.params.prompt[0].text).not.toContain("archive");
+        expect(next.sent[2]!.params.prompt.at(-1)?.text).toContain("next after recovery");
+        expect(next.sent[2]!.params.prompt.at(-1)?.text).not.toContain("archive");
+        expect(terminal(next)).toMatchObject([{ type: "done" }]);
       } else {
-        expect(errorCode(result)).toBe(mode === "interrupted archive" ? "agy_acp_history_import_failed" : "agy_acp_protocol");
+        expect(errorCode(result)).toBe(mode === "interrupted archive" ? "agy_acp_history_import_failed"
+          : mode === "cancelled without denial" ? "agy_acp_cancelled" : "agy_acp_protocol");
         const retry = await run(agent, opts);
         expect(errorCode(retry)).toBe("agy_acp_session_conflict");
         expect(methods(retry)).toEqual([]);
@@ -1701,8 +1735,8 @@ describe("host tools and multimodal replay", () => {
       return true;
     }), { parsed: request });
     expect(methods(next)).toEqual(["initialize", "session/resume", "session/prompt"]);
-    expect(next.sent.at(-1)!.params.prompt[0].text).toContain("another question");
-    expect(next.sent.at(-1)!.params.prompt[0].text).not.toContain("hi there");
+    expect(next.sent.at(-1)!.params.prompt.at(-1)?.text).toContain("another question");
+    expect(next.sent.at(-1)!.params.prompt.at(-1)?.text).not.toContain("hi there");
     expect(terminal(next)).toMatchObject([{ type: "done" }]);
   });
 

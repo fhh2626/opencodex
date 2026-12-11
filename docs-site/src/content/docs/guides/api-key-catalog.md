@@ -1017,8 +1017,13 @@ Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep
   removing the workspace. If cleanup cannot be confirmed, OpenCodex logs a warning, retains
   the workspace and fails any affected turn. Retained workspaces can accumulate after repeated failures.
 - **Client tools:** OpenCodex forwards both direct and wrapped Antigravity MCP calls for tools advertised by the
-  client. The client runs the tool with its normal permission checks. You do not need to grant the CLI access to the
-  client’s project directory or auto-approve CLI tools.
+  client, including tools from MCP servers connected to that client. The client runs the tool under its normal
+  permission checks. OpenCodex tells the model to use the advertised tools through the client, or answer without
+  tools when none are available. The instruction does not permit CLI tools or direct MCP calls from the CLI. If the
+  client advertises a `read` tool, OpenCodex directs host file reads, including skill reads, to it. If Antigravity
+  requests a native read and stops without an answer after permission is declined, OpenCodex returns
+  `agy_acp_native_read_denied` and tells you whether a client read tool is available. You do not need to grant the
+  CLI access to the client’s project directory or auto-approve CLI tools.
 - **Quota errors and CLI conversation history:** When Antigravity CLI reports an upstream quota-exhausted error as a
   standalone `⚠` warning banner on `end_turn`, OpenCodex returns HTTP 429 `agy_acp_quota_exhausted` (`rate_limit_error`)
   with fixed text rather than streaming the warning as a normal assistant reply, and never switches accounts automatically.

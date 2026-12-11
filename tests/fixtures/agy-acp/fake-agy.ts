@@ -68,7 +68,8 @@ process.stdin.on("data", (chunk: string) => {
     } else if (frame.method === "session/prompt") {
       const update = (sessionUpdate: string, text: string) =>
         write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: frame.params.sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
-      const prompt: string = frame.params.prompt[0].text;
+      const prompt: string = frame.params.prompt.filter((block: { type: string }) => block.type === "text")
+        .map((block: { text: string }) => block.text).join("\n");
       const images = frame.params.prompt.filter((block: { type: string }) => block.type === "image");
       if ((prompt.includes("fixture expect native image") && (!acceptsImages || images.length !== 1
         || images[0].mimeType !== "image/png" || images[0].data !== "AQ=="))

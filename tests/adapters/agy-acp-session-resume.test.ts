@@ -32,7 +32,7 @@ test("cold continuation reserves a bound cursor once across overlapping requests
     const completed = await first;
     expect(terminal(completed)).toMatchObject([{ type: "done" }]);
     expect(completed.sent.map(frame => frame.method)).toEqual(["initialize", "session/resume", "session/prompt"]);
-    expect(completed.sent.at(-1)?.params.prompt[0].text).toContain("follow-up");
-    expect(completed.sent.at(-1)?.params.prompt[0].text).not.toContain("hi there");
+    expect(completed.sent.at(-1)?.params.prompt.at(-1)?.text).toContain("follow-up");
+    expect(completed.sent.at(-1)?.params.prompt.at(-1)?.text).not.toContain("hi there");
   } finally { await removeTreeWithRetry(home); }
 });

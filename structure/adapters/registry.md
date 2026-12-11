@@ -107,7 +107,12 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   Caller-advertised tools use the capture-only CodeBuddy MCP helper. `src/adapters/agy-acp/client-tools.ts` accepts
   direct tool aliases and ACP `call_mcp_tool` envelopes for the staged `opencodex` server only. Both formats must
   match a tool in the current catalog. Each turn returns at most one matched call after child cleanup, and the host
-  executes it under its own tool permissions.
+  executes it under its own tool permissions. Each turn prompt directs the model to use only the current staged catalog,
+  including MCP tools exposed by the client, or answer without tools when the catalog is empty. The system prompt does
+  not retain the initial catalog on resume. The policy rules out direct CLI calls
+  to MCP servers and native tool fallback. With a staged host `read` tool, it directs host project and skill reads
+  to that tool. If a native `read_file` permission request is cancelled and the turn ends without an answer or a
+  client tool call, the adapter reports `agy_acp_native_read_denied` with guidance based on whether host `read` is available.
   Staged tool schemas fill missing array items at schema positions while preserving literal values and caller definitions; the resulting catalog is revalidated before writing.
   Both argument aliases are limited to depth 64, 10,000 JSON values, and 2 MiB of serialized UTF-8.
   A frame handling error fails the current turn through the usual child cleanup.

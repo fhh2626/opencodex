@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { PI_SUMMARY_INSTRUCTION } from "../../src/adapters/agy-acp/compaction";
+import { MAX_SUMMARY_PROMPT_BYTES, PI_SUMMARY_INSTRUCTION } from "../../src/adapters/agy-acp/compaction";
+import { acpPromptBlocks } from "../../src/adapters/agy-acp/acp";
 import { parsed, run, script, terminal } from "../fixtures/agy-acp/harness";
 
 const envelope = "INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[0].parameters: missing field.";
@@ -27,16 +28,35 @@ describe("upstream invalid argument envelope", () => {
   });
 });
 
+function summaryRequest(text: string) {
+  const instructions = `${PI_SUMMARY_INSTRUCTION}\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
+  const content = `<conversation>\n[User]: ${text}\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:`;
+  return parsed({ _agyAcpSummaryTurn: true, _rawBody: { instructions, input: [{ role: "user", content }] },
+    context: { systemPrompt: [instructions], messages: [{ role: "user", content, timestamp: 0 }] } });
+}
+
+test.each([0, 1024])("a Pi summary accounts for the per-turn tool instruction before creating a session (%s bytes of headroom)", async headroom => {
+  const bare = acpPromptBlocks(summaryRequest(""), true)[0];
+  if (bare?.type !== "text") throw new Error("expected text-only summary fixture");
+  const request = summaryRequest("x".repeat(MAX_SUMMARY_PROMPT_BYTES - Buffer.byteLength(bare.text) - headroom));
+  const result = await run(script(), { parsed: request });
+  if (headroom === 0) {
+    expect(terminal(result)).toMatchObject([{ type: "error", code: "context_length_exceeded" }]);
+    expect(result.probed).toBe(0);
+    expect(result.sent).toEqual([]);
+  } else {
+    expect(terminal(result)).toMatchObject([{ type: "done" }]);
+    expect(result.sent.some(frame => frame.method === "session/prompt")).toBe(true);
+  }
+});
+
 test.each([
   [envelope, "agy_acp_upstream_invalid_argument", false],
   [envelope, "agy_acp_upstream_invalid_argument", true],
   ["\n⚠ Model quota reached for this fixture\n", "agy_acp_quota_exhausted", false],
   ["\n⚠ Model quota reached for this fixture\n", "agy_acp_quota_exhausted", true],
 ] as const)("a Pi summary does not publish an ACP error as checkpoint text (%s, %s, thinking: %s)", async (text, code, thinking) => {
-  const instructions = `${PI_SUMMARY_INSTRUCTION}\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
-  const content = "<conversation>\n[User]: fixture\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:";
-  const request = parsed({ _agyAcpSummaryTurn: true, _rawBody: { instructions, input: [{ role: "user", content }] },
-    context: { systemPrompt: [instructions], messages: [{ role: "user", content, timestamp: 0 }] } });
+  const request = summaryRequest("fixture");
   const result = await run(script((frame, api) => {
     if (frame.method !== "session/prompt") return;
     if (thinking) api.notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "fixture reasoning" } });

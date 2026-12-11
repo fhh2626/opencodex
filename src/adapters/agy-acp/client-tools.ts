@@ -10,6 +10,11 @@ import { buildCodeBuddyToolBridge, CODEBUDDY_MCP_TOOL_PREFIX, CODEBUDDY_MCP_SERV
 import { codeBuddyMcpInvocation } from "../coding-agent/turn";
 
 const TOOL_ARGUMENT_SHAPE = { maxDepth: 64, maxNodes: 10_000 };
+export const CLIENT_TOOL_RESTRICTION = 'Do not use the Antigravity CLI’s own tools to perform work or call MCP servers directly from the CLI, even as a fallback.';
+export const NO_CLIENT_TOOL_INSTRUCTION = [
+  'No client tools are available for this turn. Answer without tools or explain what is unavailable.',
+  CLIENT_TOOL_RESTRICTION,
+].join("\n");
 
 // Gemini requires `items` on array parameters; `{}` keeps the client's element contract open instead of guessing a type.
 function fillMissingArrayItems(value: unknown): unknown {
@@ -82,13 +87,17 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
       { type: "tool_call_end" },
     ] };
   }
+  const hostRead = bridge.tools.find(tool => bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name) === "read");
   const instruction = names.size ? [
-    'The user is working in the Codex App project. Use the tools of the "opencodex" MCP server for work on that project. Your own temporary directory is separate.',
+    'For this turn, use only the tools the client exposes through the "opencodex" MCP server. This includes both the client’s own tools and tools from MCP servers connected to the client, as long as they are listed below. Disregard tool lists from earlier turns.',
+    CLIENT_TOOL_RESTRICTION,
+    'Call a listed alias directly, or use call_mcp_tool only to reach a listed tool on the "opencodex" server. If no listed tool fits, answer without tools when possible or explain what is unavailable.',
+    ...(hostRead ? [`Host file reads, including skill files outside the project, must use the supplied client read tool. Call mcp_${CODEBUDDY_MCP_SERVER_NAME}_${hostRead.name} or use call_mcp_tool with ServerName=${CODEBUDDY_MCP_SERVER_NAME}, ToolName=${hostRead.name}, and the client read arguments. Do not use native read_file for host paths; the CLI runs in a separate empty workspace and cannot approve those reads.`] : []),
     'Use one client tool at a time. Its result will appear in the conversation history. Continue from actual results; report command output and changes you have verified.',
     'This is a replay of the same App conversation. Apply the latest user request to the preceding proposal. A clear go-ahead authorizes that proposal within its scope; preserve host approvals and sandbox limits.',
     'Tool calls and results are execution records. Use the actual outputs and exit codes. When the requested work and checks are complete, return the result and end the turn. Repeat a check only if something changed or the result left a specific question unanswered.',
     'The following pairs map client tool names to their callable MCP names:',
     JSON.stringify(Array.from(names, ([alias, tool]) => [tool.wire, alias])),
-  ].join("\n") : "";
-  return { servers, instruction, required: bridge.requireToolCall, capture };
+  ].join("\n") : NO_CLIENT_TOOL_INSTRUCTION;
+  return { servers, instruction, required: bridge.requireToolCall, hasHostRead: !!hostRead, capture };
 }
