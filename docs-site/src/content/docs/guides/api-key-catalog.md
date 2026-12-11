@@ -1016,6 +1016,9 @@ Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep
   for its leader and process group on POSIX, or for tree termination and leader closure on Windows, before
   removing the workspace. If cleanup cannot be confirmed, OpenCodex logs a warning, retains
   the workspace and fails any affected turn. Retained workspaces can accumulate after repeated failures.
+- **Client tools:** OpenCodex forwards both direct and wrapped Antigravity MCP calls for tools advertised by the
+  client. The client runs the tool with its normal permission checks. You do not need to grant the CLI access to the
+  client’s project directory or auto-approve CLI tools.
 - **Quota errors and CLI conversation history:** When Antigravity CLI reports an upstream quota-exhausted error as a
   standalone `⚠` warning banner on `end_turn`, OpenCodex returns HTTP 429 `agy_acp_quota_exhausted` (`rate_limit_error`)
   with fixed text rather than streaming the warning as a normal assistant reply, and never switches accounts automatically.

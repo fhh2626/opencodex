@@ -104,8 +104,10 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   Explicit disallowed or contradictory model-family evidence in the model ID or label invalidates the selection. The adapter checks the model and thinking level again after processing all complete frames in the current stdout batch and before spending the dispatch permit.
   Selection rejects duplicate setting IDs, oversized snapshots and nested groups. The adapter ignores updates
   until it has a session ID and accepts updates only for that session. Permission requests are answered `cancelled`.
-  Caller-advertised tools use the capture-only CodeBuddy MCP helper. Each turn returns at most one matched call after
-  child cleanup. The host executes it under its own tool permissions.
+  Caller-advertised tools use the capture-only CodeBuddy MCP helper. `src/adapters/agy-acp/client-tools.ts` accepts
+  direct tool aliases and ACP `call_mcp_tool` envelopes for the staged `opencodex` server only. Both formats must
+  match a tool in the current catalog. Each turn returns at most one matched call after child cleanup, and the host
+  executes it under its own tool permissions.
   Staged tool schemas fill missing array items at schema positions while preserving literal values and caller definitions; the resulting catalog is revalidated before writing.
   Both argument aliases are limited to depth 64, 10,000 JSON values, and 2 MiB of serialized UTF-8.
   A frame handling error fails the current turn through the usual child cleanup.

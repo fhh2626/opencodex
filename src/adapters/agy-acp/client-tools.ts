@@ -58,8 +58,18 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
     const call = raw as Record<string, unknown>;
     if (typeof call.name !== "string" || typeof call.toolCallId !== "string") return;
     if (!sibling && (call.status === "failed" || call.status === "cancelled")) return;
-    const tool = names.get(call.name);
-    const input = call.rawInput ?? call.args;
+    let name = call.name;
+    let input = call.rawInput ?? call.args;
+    // Newer Antigravity CLI versions multiplex MCP calls through a built-in wrapper.
+    // Only unwrap this turn's staged server, then use the same advertised-tool lookup.
+    if (name === "call_mcp_tool") {
+      if (!input || typeof input !== "object" || Array.isArray(input)) return;
+      const { ServerName, ToolName, Arguments } = input as Record<string, unknown>;
+      if (ServerName !== CODEBUDDY_MCP_SERVER_NAME || typeof ToolName !== "string") return;
+      name = `mcp_${CODEBUDDY_MCP_SERVER_NAME}_${ToolName}`;
+      input = Arguments;
+    }
+    const tool = names.get(name);
     if (!tool || !input || typeof input !== "object" || Array.isArray(input)) return;
     const args = { ...input } as Record<string, unknown>;
     const props = tool.schema.properties;
