@@ -536,6 +536,33 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
     } finally { await server.stop(true); }
   }));
 
+  test.each(["chat/completions", "messages"])("%s preserves trusted history failure details and retry veto", endpoint => withHistoryImportSetting(undefined, async () => {
+    saveConfig(config());
+    const server = startServer(0);
+    try {
+      for (const stream of [false, true]) for (const [marker, status, detail] of [
+        ["fixture bad history acknowledgement", 502, "partial session will not be retried"],
+        ["fixture low remaining context", 400, "too little active context"],
+      ] as const) {
+        const response = await fetch(new URL(`/v1/${endpoint}`, server.url), {
+          method: "POST", headers: { "content-type": "application/json", "thread-id": crypto.randomUUID() },
+          body: JSON.stringify({ model, max_tokens: 256, stream, messages: [
+            { role: "user", content: marker }, { role: "assistant", content: "old answer" }, { role: "user", content: "unsent" },
+          ] }),
+        });
+        const text = await response.text();
+        expect(text).toContain(detail);
+        expect(text).not.toContain("do not relay this history reply");
+        if (stream && response.status === 200) expect(text).toContain('"retryable":false');
+        else {
+          expect(response.status).toBe(status);
+          expect(response.headers.get("x-should-retry")).toBe("false");
+        }
+      }
+      expect(readFileSync(methodsFile, "utf8").split("\n").filter(m => m === "session/prompt")).toHaveLength(4);
+    } finally { await server.stop(true); }
+  }));
+
   test("an interrupted Messages import reports a terminal error and cannot resend any part", () => withHistoryImportSetting(undefined, async () => {
     saveConfig(config());
     const server = startServer(0);
@@ -549,7 +576,7 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
       });
       const response = await send();
       expect(response.status).toBe(502);
-      expect(await response.json()).toMatchObject({ error: { type: "api_error", message: expect.stringContaining("partial session will not be retried") } });
+      expect(await response.json()).toMatchObject({ retryable: false, error: { type: "api_error", message: expect.stringContaining("partial session will not be retried") } });
       const retry = await send();
       expect(retry.status).toBe(400); // Messages maps the Responses invalid-request terminal to 400.
       await retry.text();

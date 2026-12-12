@@ -28,6 +28,48 @@ describe("upstream invalid argument envelope", () => {
   });
 });
 
+test("provider diagnostics report only numeric clipping facts", async () => {
+  const { setDebugSettings, clearDebugSettings } = await import("../../src/lib/debug-settings");
+  const { getDebugLogEntries, resetDebugLogBufferForTests } = await import("../../src/lib/debug-log-buffer");
+  setDebugSettings({ debug: true });
+  resetDebugLogBufferForTests();
+  try {
+    const request = parsed();
+    // Inject optional replay blocks after first-turn admission. Real multi-turn histories
+    // require a bound cursor or a lossless archive and cannot be silently clipped.
+    await run(script(frame => {
+      if (frame.method === "session/new") request.context.messages.unshift(
+        { role: "user", content: "SECRET".repeat(40000) },
+        { role: "assistant", content: [{ type: "text", text: "history" }] },
+      );
+    }), { parsed: request });
+    const lines = getDebugLogEntries().filter(e => e.line.startsWith("[ocx:agy-acp:"));
+    const budget = lines.find(e => e.line.includes(":prompt-budget]"));
+    const data = JSON.parse(budget!.line.split("] ")[1]!);
+    expect(data.ingressBytes).toBeGreaterThan(data.promptBytes);
+    expect(data.blocksClipped + data.blocksDropped).toBeGreaterThan(0);
+    expect(data.latestUserPreserved).toBe(true);
+    expect(Object.values(data).every(v => typeof v === "number" || typeof v === "boolean")).toBe(true);
+    expect(JSON.stringify(lines)).not.toContain("SECRET");
+    resetDebugLogBufferForTests();
+    await run(script());
+    expect(getDebugLogEntries().some(e => e.line.includes(":prompt-budget]"))).toBe(false);
+  } finally { clearDebugSettings(); resetDebugLogBufferForTests(); }
+});
+
+test.each([true, false])("provider diagnostics report only fixed codes for local envelope and policy failures (local: %s)", async local => {
+  const { setDebugSettings, clearDebugSettings } = await import("../../src/lib/debug-settings");
+  const { getDebugLogEntries, resetDebugLogBufferForTests } = await import("../../src/lib/debug-log-buffer");
+  setDebugSettings({ debug: true });
+  resetDebugLogBufferForTests();
+  try {
+    const result = local ? await turn(envelope) : await run(script(), { local: false });
+    const code = local ? "agy_acp_upstream_invalid_argument" : (terminal(result)[0] as { code: string }).code;
+    const entry = getDebugLogEntries().find(e => e.line.includes("agy-acp:failure]"));
+    expect(JSON.parse(entry!.line.split("] ")[1]!)).toEqual({ code });
+  } finally { clearDebugSettings(); resetDebugLogBufferForTests(); }
+});
+
 function summaryRequest(text: string) {
   const instructions = `${PI_SUMMARY_INSTRUCTION}\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
   const content = `<conversation>\n[User]: ${text}\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:`;

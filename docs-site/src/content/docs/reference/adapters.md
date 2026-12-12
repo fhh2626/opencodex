@@ -505,6 +505,9 @@ a JEV combo's `decisionProvider` (see [Combos](/guides/combos/)).
   bridges when their send accounting can admit recovery. Under an enforced spend ceiling, each
   send in the recovery flow uses its own reported usage, including HTTP errors. When the provider
   reports no usage, the send's reservation estimate continues to count toward the limit.
+  A recognized replay refusal from the summary ends recovery before the smaller resend and
+  defaults to `x-should-retry: false`. An explicit veto always applies. If `replayRefusalRetryable` is enabled,
+  `upstream_reset_replay_refused` without an explicit veto can return HTTP 502 and `x-should-retry: true`.
 - Translated Anthropic Messages reasoning replay shares the request translation budget, including
   encoding/decoding copy overhead. Requests exceeding it return HTTP 413 with
   `translation_buffer_limit`; signatures and opaque reasoning data are never truncated to fit.
@@ -778,11 +781,15 @@ Use `liveModels: false` for a static catalog; Settings can switch between the tw
   `runtime.{region}.kiro.dev` URL follows the imported credential's API region; only that canonical
   shape is eligible for one budgeted fallback to `q.{region}.amazonaws.com` after an endpoint,
   signature, DNS, or connection failure, or HTTP 502/503/504 received before output.
+  After an HTTP error, Kiro requires a conclusive replay-safety check before endpoint fallback
+  or throttle recovery. An inconclusive check yields `x-should-retry: false` without `Retry-After`.
 - Owns replay-safe connection-reset recovery, that single eligible endpoint fallback, one OAuth
   refresh/replay after HTTP 401, and bounded recovery for transient Kiro 429s. A shared cooldown and
   single post-cooldown probe prevent concurrent requests from exhausting independent retry budgets;
   hard quota failures are not retried on that same account, and other service errors are not replayed. Every Kiro physical send uses
-  configured provider egress. A header deadline returns 504; caller cancellation stops the turn.
+  configured provider egress. A header deadline before the physical send returns HTTP 504. After a
+  POST is sent, a header deadline returns `upstream_reset_replay_refused` under the
+  [client retry policy](/reference/proxy-formats/#replay-refusals). Caller cancellation stops the turn.
   Final HTTP 5xx bodies use fixed public text without upstream detail.
 - Its non-streaming parser drains the same event stream for the web-search loop.
 - Reports per-account usage. `AmazonCodeWhispererService.GetUsageLimits` on
@@ -916,6 +923,15 @@ compatibility pair: `agent.v1.AgentService/RunSSE` for server output and
 - Uses `runTurn` rather than the ordinary fetch/parse path. Requests, server events, tool arguments,
   usage checkpoints, and client replies are encoded with `@bufbuild/protobuf` schemas in
   `cursor/gen/agent_pb.ts` and framed as Connect messages.
+- Decodes compressed replies asynchronously with a 16 MiB per-frame ceiling, a 200× expansion
+  limit with an 8 MiB floor, and a 32 MiB cumulative allowance per turn. The allowance applies to
+  frames carrying the compressed flag and counts both decompressed output and unchanged `identity`
+  payload bytes. Identity frames do not reserve additional decoder output capacity. Exceeding a
+  compression limit fails the turn. Releasing earlier frames does not replenish the allowance.
+- Compression-limit failures use the internal transport code `payload_too_large`; unsupported
+  encodings and decoding failures use `invalid_flags`. The adapter reports a sanitized error message
+  without forwarding these codes to clients. Translator-buffer budget failures are reported
+  separately with the public error code `translation_buffer_limit`.
 - Replays conversation state through content-addressed blobs, maps server tool calls back to Codex,
   discovers live Cursor models through the protobuf `GetUsableModels` RPC, and retries only before a
   run request is committed to the wire.
@@ -1150,6 +1166,15 @@ The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (includ
 - Switching an existing chat to ACP imports compatible history by default when the client selects the ACP provider explicitly and sends a stable thread ID, the full history, and a new user message. To turn this off, set `OPENCODEX_AGY_IMPORT_HISTORY=0` in the OpenCodex server environment. OpenCodex sends the archived text and completed tool exchanges in order as data, excluding provider-private reasoning. For Responses clients such as Pi, this includes original inline images in earlier user messages and tool results when the CLI advertises image support. It supports up to ten history prompts, each with up to 144,000 UTF-8 bytes of archive text, plus the current user prompt. The archive allows up to 64 inline images, with a limit of 4 MiB of base64 per image and 6 MiB in total. Remote image URLs, file references, other unsupported attachments, and unresolved tool calls are refused. If an acknowledgement is missing or the active context is exhausted, OpenCodex stops without silently trimming the archive. Import prompts use Antigravity quota, and their acknowledgements are not shown to the client. A partial import is not automatically replayed. Subsequent turns use the original conversation and send only new content.
 - When switching a Pi chat that has no ACP binding yet, OpenCodex can import Pi's leading compaction summary as archived user text, followed by every compatible message Pi still sends. If only the summary remains, it can be imported before a new user message. OpenCodex cannot recover messages Pi no longer sends.
 - Ordinary ACP prompt text has a local budget of 180,000 UTF-8 bytes. Standalone summaries and verified post-compaction first prompts have a separate 2 MiB text budget and fail locally rather than omit history. The CLI also applies its own limits. An imported summary alone cannot authorize replacing an existing ACP session.
+- The CLI can advertise separate system instructions via `sessionCapabilities.systemPrompt` or `_meta.antigravity.systemPrompt.append`. Otherwise the system text shares the prompt budget. Each turn uses the current client tool catalog. Direct, wrapped and lazy `call_mcp_tool` calls for that catalog go back to the client for execution. For parallel calls returned together, include one result per call ID in the next request. Results may arrive in any order. Set `parallel_tool_calls` to `false` to receive at most one tool call per turn.
+- With automatic tool choice, a client tool catalog over the bridge's 128-tool limit still works when it is a Codex
+  code-mode catalog (one freeform `exec` that advertises `ALL_TOOLS`, and no separate shell tool): only `exec` (and
+  `wait`) is listed for the model, which calls the other helpers inside `exec`. Any other oversized catalog fails
+  with an error that names the tool count and the limit.
+- Outgoing inline images (not imported archives) over the per-image (4 MiB) or total (6 MiB) encoded limits are re-encoded smaller before the
+  prompt is sent, oldest first; a valid image that still cannot fit is replaced by a short text note instead of failing
+  the turn. An oversized image that cannot be decoded still fails the request with the size error.
+- With `ocx debug provider on`, `agy-acp:prompt-budget` reports text bytes before and after clipping, block and image counts, and user anchor preservation without logging prompt text. Inline images count as placeholders; payload limits apply separately.
 - Permission requests are answered `cancelled`, file system and terminal requests from the CLI are not executed, and
   errors carry fixed text: the CLI's stderr and its error messages are never returned.
 - OpenCodex scans answer and reasoning text for supported credential patterns, including values split across ACP frames.

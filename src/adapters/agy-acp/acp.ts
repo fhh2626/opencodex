@@ -12,8 +12,8 @@
  * directions may reuse an id), stop reasons map through a complete terminal table instead of passing
  * through, and nothing child-authored ever reaches an error message.
  */
-import { renderReplay, MAX_ACP_PROMPT_BYTES, type ReplayBlock } from "./replay";
-export { AcpPromptTooLarge, MAX_ACP_PROMPT_BYTES } from "./replay";
+import { renderReplay, MAX_ACP_PROMPT_BYTES, type ReplayBlock, type AcpPromptStats } from "./replay";
+export { type AcpPromptStats, AcpPromptTooLarge, MAX_ACP_PROMPT_BYTES } from "./replay";
 import { parseDataUrl } from "../image";
 import { parseAgyVersion, versionAtLeast } from "./binary";
 import type { AdapterEvent, OcxParsedRequest, OcxToolCall, OcxUsage } from "../../types";
@@ -153,15 +153,67 @@ export function acpSystemText(parsed: OcxParsedRequest): string {
   return parsed.context.systemPrompt?.filter(line => line.trim().length > 0).join("\n") ?? "";
 }
 
+const CODEX_METADATA_TAGS = [
+  "environment_context", "collaboration_mode", "skills_instructions", "plugins_instructions", "apps_instructions",
+  "app-context", "model_switch", "multi_agent_mode", "permissions instructions", "memory_instructions",
+  "codex_internal_context", "recommended_plugins", "system-reminder", "turn_aborted", "user_instructions", "INSTRUCTIONS",
+];
+const AGENTS_MD_HEADER = "# AGENTS.md instructions";
+
+/** Recognize only complete metadata envelopes. Their content cannot prove provenance. */
+export function isCodexMetadataUserText(text: string): boolean {
+  let pos = 0;
+  const skipWhitespace = () => { while (pos < text.length && /\s/.test(text[pos]!)) pos++; };
+  skipWhitespace();
+  if (pos === text.length) return false;
+  while (pos < text.length) {
+    if (text.startsWith(AGENTS_MD_HEADER, pos)) {
+      const nl = text.indexOf("\n", pos);
+      if (nl < 0) return false;
+      const suffix = text.slice(pos + AGENTS_MD_HEADER.length, nl).replace(/\r$/, "");
+      if (suffix.trim() && !suffix.startsWith(" for ")) return false;
+      pos = nl + 1;
+      skipWhitespace();
+      if (!text.startsWith("<INSTRUCTIONS", pos)) return false;
+    }
+    if (text[pos] !== "<") return false;
+    const tag = CODEX_METADATA_TAGS.find(name => text.startsWith(name, pos + 1));
+    if (!tag) return false;
+    const start = pos + 1 + tag.length;
+    if (!/[>\s/]/.test(text[start] ?? "")) return false;
+    const end = text.indexOf(">", start);
+    if (end < 0 || text.slice(start, end).includes("<")) return false;
+    if (text[start] === "/" && start !== end - 1) return false;
+    pos = end + 1;
+    if (text[end - 1] !== "/") {
+      const close = `</${tag}>`;
+      const at = text.indexOf(close, pos);
+      if (at < 0) return false;
+      pos = at + close.length;
+    }
+    skipWhitespace();
+  }
+  return true;
+}
+
+type BudgetObserver = (stats: AcpPromptStats) => void;
+
 /**
  * Flatten the conversation into the single text block one ACP prompt carries. ACP has no
  * multi-message history on session/prompt. System text is included only when the CLI did not
  * advertise `sessionCapabilities.systemPrompt` (then it travels on session/new instead, never both).
  */
-export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean, imagePattern?: RegExp, budget = MAX_ACP_PROMPT_BYTES, requireAll = false): string {
+export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean, imagePattern?: RegExp, budget = MAX_ACP_PROMPT_BYTES,
+  requireAll: boolean | BudgetObserver = false, onClipped?: BudgetObserver): string {
   const messages = parsed.context.messages;
-  const latestUser = messages.findLastIndex(message => message.role === "user");
-  const userTurnStart = messages.slice(0, latestUser).findLastIndex(m => m.role === "assistant" || m.role === "toolResult") + 1;
+  const userTexts = messages.map(m => m.role !== "user" ? "" : (typeof m.content === "string" ? m.content
+    : m.content.map(part => part.type === "text" ? part.text : "").join("\n")).trim());
+  const substantive = (text: string) => !!text && !isCodexMetadataUserText(text);
+  const latestRequest = userTexts.findLastIndex(substantive);
+  const lastUser = userTexts.findLastIndex(Boolean);
+  const latestUser = latestRequest >= 0 ? latestRequest : lastUser;
+  let latestUserBlock = -1;
+  const userTurnStart = messages.slice(0, lastUser).findLastIndex(m => m.role === "assistant" || m.role === "toolResult") + 1;
   const blocks: ReplayBlock[] = [];
   const callGroups = new Map<string, number>();
   const system = includeSystem ? acpSystemText(parsed) : "";
@@ -169,11 +221,12 @@ export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean,
 
   // A short "go ahead" can refer to both an earlier request and the preceding proposal.
   const before = messages.slice(0, Math.max(latestUser, 0));
-  const priorUser = before.findLastIndex(m => m.role === "user");
+  const priorUser = userTexts.slice(0, before.length).findLastIndex(substantive);
   const priorReply = before.findLastIndex(m => m.role === "assistant" && m.content.some(p => p.type === "text"));
   for (const [index, message] of messages.entries()) {
-    const required = requireAll || (message.role === "user" && index >= userTurnStart) || index === messages.length - 1 || message.role === "developer";
-    const anchor = index === priorUser || index === priorReply;
+    const required = requireAll === true || index === latestUser || (message.role === "user" && index >= userTurnStart) || index === messages.length - 1 || message.role === "developer";
+    const anchor = index === priorUser || index === priorReply || (message.role === "user" && index > latestRequest);
+    if (index === latestUser) latestUserBlock = blocks.length;
     if (message.role === "toolResult") {
       const body = typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
       const status = message.isError ? " error" : "";
@@ -194,7 +247,7 @@ export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean,
     const label = message.role === "assistant" ? "Assistant" : message.role === "developer" ? "System" : "User";
     blocks.push({ text: fence(label, text), required, anchor, group: index });
   }
-  return renderReplay(blocks, budget, imagePattern);
+  return renderReplay(blocks, budget, imagePattern, latestUserBlock, typeof requireAll === "function" ? requireAll : onClipped);
 }
 
 export type AcpImageBlock = { type: "image"; data: string; mimeType: string };
@@ -205,11 +258,17 @@ const SAFE_ACP_IMAGE_MIME = /^image\/[a-z0-9.+-]+$/i;
 const MAX_ACP_IMAGE_MIME_LENGTH = 64;
 const VALID_ACP_IMAGE_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
-export function acpInlineImage(url: string): AcpImageBlock {
+export function parseAcpInlineImage(url: string) {
   const image = parseDataUrl(url);
   if (!image || image.mediaType.length > MAX_ACP_IMAGE_MIME_LENGTH || !SAFE_ACP_IMAGE_MIME.test(image.mediaType)
     || !image.base64 || image.base64.length % 4 === 1 || (image.base64.includes("=") && image.base64.length % 4 !== 0)
-    || !VALID_ACP_IMAGE_BASE64.test(image.base64)) {
+    || !VALID_ACP_IMAGE_BASE64.test(image.base64)) return undefined;
+  return image;
+}
+
+export function acpInlineImage(url: string): AcpImageBlock {
+  const image = parseAcpInlineImage(url);
+  if (!image) {
     throw new UnsupportedAcpMedia("Gemini ACP requires inline image attachments in user messages or tool results.");
   }
   if (image.base64.length > MAX_ACP_IMAGE_ENCODED_BYTES) throw new UnsupportedAcpMedia("An inline image exceeds the ACP per-image encoded byte limit.");
@@ -219,8 +278,10 @@ export function acpInlineImage(url: string): AcpImageBlock {
 /** Preserve the transcript positions of images, including MCP tool results.
  * Compact text with the existing history policy before substituting image bytes.
  */
-export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean, prefix?: string, requireAll = false,
-  budget = MAX_ACP_PROMPT_BYTES): AcpPromptBlock[] {
+export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean, prefix?: string, requireAll: boolean | BudgetObserver = false,
+  budget = MAX_ACP_PROMPT_BYTES, onClipped?: BudgetObserver): AcpPromptBlock[] {
+  const observe = typeof requireAll === "function" ? requireAll : onClipped;
+  const prefixBytes = prefix ? Buffer.byteLength(prefix) + 2 : 0;
   const images: string[] = [];
   let totalImageBytes = 0;
   const marker = crypto.randomUUID();
@@ -237,7 +298,9 @@ export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean
   });
   const pattern = new RegExp(marker + "(\\d+)" + marker, "g");
   const text = buildAcpPrompt({ ...parsed, context: { ...parsed.context, messages } }, includeSystem, images.length ? pattern : undefined,
-    budget - (prefix ? Buffer.byteLength(prefix) + 2 : 0), requireAll);
+    budget - prefixBytes, requireAll === true, observe && (stats => observe({ ...stats,
+      ingressBytes: stats.ingressBytes + prefixBytes, promptBytes: stats.promptBytes + prefixBytes, budgetBytes: budget,
+    })));
   const blocks: AcpPromptBlock[] = [];
   if (prefix) blocks.push({ type: "text", text: prefix + "\n\n" });
   let offset = 0;
@@ -296,11 +359,11 @@ export function mapAcpUsage(raw: unknown): OcxUsage | undefined {
   const cachedRead = nonNegativeToken(u.cachedReadTokens);
   const cachedWrite = nonNegativeToken(u.cachedWriteTokens);
   const thought = nonNegativeToken(u.thoughtTokens);
-  const inputTokens = input ?? 0;
+  // ACP excludes cache reads/writes from input; OcxUsage includes them.
+  const inputTokens = (input ?? 0) + (cachedRead ?? 0) + (cachedWrite ?? 0);
   const outputTokens = output ?? 0;
-  const hasPositive = inputTokens > 0 || outputTokens > 0
-    || (cachedRead ?? 0) > 0 || (cachedWrite ?? 0) > 0 || (thought ?? 0) > 0;
-  if (!hasPositive || !Number.isSafeInteger(inputTokens + outputTokens)) return undefined;
+  const hasPositive = inputTokens > 0 || outputTokens > 0 || (thought ?? 0) > 0;
+  if (!hasPositive || !Number.isSafeInteger(inputTokens) || !Number.isSafeInteger(inputTokens + outputTokens)) return undefined;
   return {
     inputTokens,
     outputTokens,

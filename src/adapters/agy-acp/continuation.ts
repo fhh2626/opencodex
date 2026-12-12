@@ -25,6 +25,8 @@ function transcriptDigest(messages: readonly OcxMessage[]): string {
     content(message).filter(part => part.type !== "thinking")]));
 }
 
+type ToolBinding = { host: string; native: string };
+
 export interface SessionCursor {
   count: number;
   digest: string;
@@ -32,7 +34,8 @@ export interface SessionCursor {
   recent?: string[];
   summary?: string;
   answerMayBeOmitted?: true;
-  tool?: { host: string; native: string };
+  // Keep existing single-call rows readable across upgrades.
+  tool?: ToolBinding | ToolBinding[];
 }
 
 export function sessionCursor(messages: readonly OcxMessage[], answer: string, tool?: SessionCursor["tool"], answerMayBeOmitted = false): SessionCursor {
@@ -88,9 +91,7 @@ export function continuationInput(parsed: OcxParsedRequest, storedCursor: string
   const cursor = JSON.parse(storedCursor) as SessionCursor | null;
   if (!cursor || !Number.isSafeInteger(cursor.count) || cursor.count < 1
     || !/^[a-f0-9]{64}$/.test(cursor.digest) || !/^[a-f0-9]{64}$/.test(cursor.answer)
-    || (cursor.answerMayBeOmitted !== undefined && cursor.answerMayBeOmitted !== true)
-    || (cursor.tool !== undefined && (typeof cursor.tool?.host !== "string" || !cursor.tool.host
-      || typeof cursor.tool?.native !== "string" || !cursor.tool.native))) return;
+    || (cursor.answerMayBeOmitted !== undefined && cursor.answerMayBeOmitted !== true)) return;
   const messages = parsed.context.messages;
   if (messages.length <= cursor.count || transcriptDigest(messages.slice(0, cursor.count)) !== cursor.digest) return;
   let start = cursor.count;
@@ -100,13 +101,26 @@ export function continuationInput(parsed: OcxParsedRequest, storedCursor: string
   const calls = output.flatMap(p => p.type === "toolCall" ? [p.id] : []);
   if (digest(answer) !== cursor.answer && !(cursor.answerMayBeOmitted && answer === "")) return;
   let tail = messages.slice(start);
-  if (cursor.tool) {
-    const result = tail[0];
-    const followUps = tail.slice(1);
-    if (calls.length !== 1 || calls[0] !== cursor.tool.host || result?.role !== "toolResult"
-      || result.toolCallId !== cursor.tool.host || followUps.some(m => m.role !== "user" && m.role !== "developer")) return;
-    // agy knows the ACP call ID, not the Responses ID synthesized for the host.
-    tail = [{ ...result, toolCallId: cursor.tool.native }, ...followUps];
+  if (cursor.tool !== undefined) {
+    const bindings = Array.isArray(cursor.tool) ? cursor.tool : [cursor.tool];
+    if (!bindings.length || calls.length !== bindings.length) return;
+    const nativeIds = new Map<string, string>();
+    for (const [index, binding] of bindings.entries()) {
+      if (typeof binding?.host !== "string" || !binding.host.trim() || calls[index] !== binding.host
+        || typeof binding.native !== "string" || !binding.native.trim()) return;
+      nativeIds.set(binding.host, binding.native);
+    }
+    if (nativeIds.size !== bindings.length || new Set(nativeIds.values()).size !== bindings.length) return;
+    // Results may complete out of order. Consume each host ID exactly once before resuming agy.
+    for (let i = 0; i < bindings.length; i++) {
+      const result = tail[i];
+      if (result?.role !== "toolResult") return;
+      const native = nativeIds.get(result.toolCallId);
+      if (!native) return;
+      nativeIds.delete(result.toolCallId);
+      tail[i] = { ...result, toolCallId: native };
+    }
+    if (tail.slice(bindings.length).some(m => m.role !== "user" && m.role !== "developer")) return;
   } else if (calls.length || !tail.some(m => m.role === "user")
     || tail.some(m => m.role !== "user" && m.role !== "developer")) return;
   return { ...parsed, context: { ...parsed.context, messages: tail } };
@@ -122,7 +136,8 @@ export function canRebuildAgyHistory(input: OcxParsedRequest, storedCursor: stri
 }
 
 export function agyAcpThreadId(parsed: OcxParsedRequest): string | undefined {
-  const thread = parsed._agyAcpThreadId ?? parsed._codexOwnThreadId;
+  // Ingress deliberately stamps undefined for ambiguous or inadmissible threads.
+  const thread = Object.hasOwn(parsed, "_agyAcpThreadId") ? parsed._agyAcpThreadId : parsed._codexOwnThreadId;
   if (thread && thread.length <= 512) return thread;
 }
 

@@ -8,8 +8,9 @@ import { agyAcpPolicyRefusal } from "../../adapters/agy-acp/policy";
 import { admitAgyHistoryImport, AGY_ACP_IMPORT_ENV, AGY_LEGACY_CREATION_HEADER } from "../../adapters/agy-acp/history-import";
 import type { RouteResult } from "../../router";
 import type { OcxConfig, OcxParsedRequest } from "../../types";
-import { resolveAgyAcpPrincipalSeed } from "../agy-acp-principal";
+import { isAgyAcpPrincipalSeedCurrent, resolveAgyAcpPrincipalSeed, stableAgyAcpThreadId } from "../agy-acp-principal";
 import type { HandleResponsesOptions } from "./core-options";
+import { advisorPlanRootConfig } from "./advisor-plan-slot";
 import { markProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
 import { markPolicyCandidateRefusal } from "./policy-request-scope";
 import type { RequestLogContext } from "../request-log";
@@ -61,7 +62,7 @@ export function directAgyAcpCompactRefusal(route: Pick<RouteResult, "combo" | "r
 }
 
 export const AGY_ACP_REPARSE_FIELDS = [
-  "_agyAcpThreadId", "_agyAcpPrincipalSeed", "_agyAcpCompactedTurn", "_agyAcpSummaryTurn",
+  "_agyAcpThreadId", "_agyAcpPrincipalSeed", "_agyAcpContinuationAuthority", "_agyAcpCompactedTurn", "_agyAcpSummaryTurn",
 ] as const satisfies readonly (keyof OcxParsedRequest)[];
 
 /** Inspect the original wire request before cache-key promotion or route rewrites. */
@@ -78,9 +79,23 @@ export function captureAgyAcpIngress(options: HandleResponsesOptions, req: Reque
   return {
     inboundWire,
     stamp(parsed: OcxParsedRequest, inboundOwnThreadId: string | undefined): void {
-      parsed._agyAcpPrincipalSeed = options.agyAcpPrincipalSeed === null ? undefined
+      const seed = options.agyAcpPrincipalSeed === null ? undefined
         : options.agyAcpPrincipalSeed ?? resolveAgyAcpPrincipalSeed(req, config, options.admission);
-      parsed._agyAcpThreadId = inboundOwnThreadId ?? (req.headers.get("session_id")?.trim() || req.headers.get("session-id")?.trim() || undefined);
+      const wireThread = stableAgyAcpThreadId(req.headers);
+      // A thread header that disagrees with another session spelling is ambiguous, not a fallback.
+      const fallbackThread = inboundOwnThreadId !== undefined && wireThread !== inboundOwnThreadId ? undefined : wireThread;
+      const thread = options.agyAcpThreadId === null ? undefined
+        : options.agyAcpThreadId !== undefined ? options.agyAcpThreadId.trim() || undefined : fallbackThread;
+      parsed._agyAcpPrincipalSeed = seed;
+      parsed._agyAcpThreadId = thread;
+      if (seed && (thread || (summaryTurn && options.agyAcpThreadId !== null))) {
+        parsed._agyAcpContinuationAuthority = {
+          seed,
+          thread,
+          current: () => isAgyAcpPrincipalSeedCurrent(seed, advisorPlanRootConfig(config))
+            && !options.abortSignal?.aborted && !req.signal.aborted,
+        };
+      }
       if (compactedTurn) parsed._agyAcpCompactedTurn = true;
       if (summaryTurn) parsed._agyAcpSummaryTurn = true;
     },

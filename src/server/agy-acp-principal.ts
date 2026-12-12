@@ -13,6 +13,16 @@ import {
   type DataPlaneAdmissionSource,
 } from "./auth-cors";
 
+/** One unambiguous caller conversation identity across the accepted wire spellings. */
+export function stableAgyAcpThreadId(headers: Headers): string | undefined {
+  const identities = new Set([
+    headers.get("thread-id")?.trim(),
+    headers.get("session_id")?.trim(),
+    headers.get("session-id")?.trim(),
+  ].filter((value): value is string => !!value));
+  return identities.size === 1 ? identities.values().next().value : undefined;
+}
+
 function credentialFromSource(headers: Headers, source: DataPlaneAdmissionSource): string | undefined {
   if (source === "dedicated") return headers.get("x-opencodex-api-key")?.trim() || undefined;
   if (source === "bearer") return authorizationCredential(headers)?.trim() || undefined;
@@ -77,10 +87,14 @@ export function isAgyAcpPrincipalSeedCurrent(seed: string | undefined, config: P
   const environment = process.env.OPENCODEX_API_AUTH_TOKEN?.trim();
   if (environment && keyedAgyAcpPrincipalSeed("environment", "", environment) === seed) return true;
   for (const key of config.apiKeys ?? []) {
-    if (keyedAgyAcpPrincipalSeed("configured", key.id, key.key) === seed) return true;
+    // The same secret may now resolve to the environment or an earlier configured key.
+    if (keyedAgyAcpPrincipalSeed("configured", key.id, key.key) === seed) {
+      return keyedSeedForToken(key.key, config, "dedicated") === seed;
+    }
     const pending = key.pendingRotation;
-    if (pending && Date.parse(pending.expiresAt) > Date.now()
-      && keyedAgyAcpPrincipalSeed("configured", key.id, pending.key) === seed) return true;
+    if (pending && keyedAgyAcpPrincipalSeed("configured", key.id, pending.key) === seed) {
+      return keyedSeedForToken(pending.key, config, "dedicated") === seed;
+    }
   }
   return false;
 }

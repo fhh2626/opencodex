@@ -24,6 +24,11 @@ export const RESPONSES_CORE_MODULES = [
   "native-replay-guard.ts",
   // Reached from passthrough delivery: opt-in estimated usage for providers that omit it (#7427).
   "estimated-usage.ts",
+  // Reached from request preparation and compact: hard-lock side-request reroute of routed sessions.
+  "hard-lock-session-provenance.ts",
+  "hard-lock-side-reroute.ts",
+  // Reached from request normalization: routed roster guidance while the hard lock blocks.
+  "hard-lock-roster-guidance.ts",
   "native-steering.ts",
   "native-steering-settings.ts",
   "native-steering-policy.ts",
@@ -117,6 +122,7 @@ export const RESPONSES_CORE_MODULES = [
   "buffered-sse-json.ts",
   "terminal-error-redaction.ts",
   "non-replayable-error.ts",
+  "native-terminal-replay.ts",
   "sidecar-execution.ts",
   "sidecar-send-budget.ts",
   "completion-policy.ts",

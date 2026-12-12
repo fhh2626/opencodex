@@ -34,7 +34,7 @@ import {
   currentSelection, effortLabels, findSelector, matchValue, parseConfigOptions, proveModel,
   type AcpConfigOption, type AcpSelectValue,
 } from "./options";
-import { AGY_ACP_MIN_VERSION, AGY_INSTALL_HINT, MAX_AGY_VERSION_OUTPUT_LENGTH, probeAgyVersion, readAgyExecutable, resolveAgyBinary, type AgyVersionProbe } from "./binary";
+import { AGY_ACP_MIN_VERSION, AGY_INSTALL_HINT, MAX_AGY_VERSION_OUTPUT_LENGTH, probeAgyVersion, readAgyExecutable, resolveAgyBinary, type AgyExecutable, type AgyVersionProbe } from "./binary";
 import { AgyAcpCleanupError, AgyAcpTreeCleanupError, agySpawnCreatedNoProcess, createTurnWorkspace, defaultAgyAcpSpawn, reapProcessTree, type AgyAcpChild, type AgyAcpSpawn, type TurnWorkspace } from "./process";
 import { agyCatalogSelection, launchForProfile } from "./profiles";
 import { agyAcpThreadId, canRebuildAgyHistory, compactedContinuation, continuationInput, newSessionLease, openAgySessionStore, sessionCursor, sessionKey, sessionScope } from "./continuation";
@@ -43,7 +43,9 @@ import { durableAgyAcpPrincipal, validAgyAcpPrincipalSeed } from "./principal";
 import { takeAgyFirstTurn } from "./first-turn";
 import { AGY_IMPORT_ACK, AgyHistoryImportError, agyHistoryChunkPrompt, prepareAgyHistoryImport, takeAgyHistoryImport, type AgyHistoryImport } from "./history-import";
 import { AcpTurnOutput } from "./output-redaction";
-import { CLIENT_TOOL_RESTRICTION, NO_CLIENT_TOOL_INSTRUCTION, stageClientTools } from "./client-tools";
+import { debugProviderDiagnostic } from "../../lib/debug";
+import { fitAcpImages } from "./images";
+import { AgyToolCatalogError, CLIENT_TOOL_RESTRICTION, NO_CLIENT_TOOL_INSTRUCTION, stageClientTools } from "./client-tools";
 import { agyAcpPolicyRefusal } from "./policy";
 
 /** Identity only: the transport is stdio. Never fetched. */
@@ -70,6 +72,7 @@ const FAILURE_MESSAGES: Record<Exclude<AcpFailureCode, "agy_login_required">, st
 };
 
 function failure(code: AcpFailureCode, detail?: string): ErrorEvent {
+  debugProviderDiagnostic("agy-acp", "failure", { code });
   if (code === "agy_login_required") return { type: "error", status: 401, errorType: "authentication_error", code, message: LOGIN_MESSAGE };
   const status = code === "agy_acp_unavailable" ? 503 : 502;
   const message = detail ? `${FAILURE_MESSAGES[code]} (${detail})` : FAILURE_MESSAGES[code];
@@ -83,6 +86,7 @@ function emitVersionFailure(version: Exclude<AgyVersionProbe, { ok: true }>, emi
 }
 
 function invalidRequest(code: string, message: string): ErrorEvent {
+  debugProviderDiagnostic("agy-acp", "failure", { code });
   return { type: "error", status: 400, errorType: "invalid_request_error", code, message };
 }
 
@@ -94,6 +98,17 @@ function historyRejected(): ErrorEvent {
 function summaryContextExceeded(): ErrorEvent {
   return invalidRequest("context_length_exceeded", "Context length exceeded: the ACP summary input exceeds the local limit. Split the summary input and retry.");
 }
+
+// Trusted direct adapter callers need not supply a live ingress fence. Once
+// supplied, neither a changed identity nor a lost admission can authorize a turn.
+function currentAuthority(parsed: OcxParsedRequest): boolean {
+  const authority = parsed._agyAcpContinuationAuthority;
+  if (!authority) return true;
+  try {
+    return authority.seed === parsed._agyAcpPrincipalSeed && authority.thread === parsed._agyAcpThreadId && authority.current();
+  } catch { return false; }
+}
+const lostAuthority = () => sessionFailure("agy_acp_session_conflict", "This request is no longer authorized to continue the ACP session.");
 
 function sessionFailure(code: string, message: string): ErrorEvent {
   return { type: "error", status: 409, errorType: "invalid_request_error", code, message };
@@ -210,9 +225,14 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         internalDecisionCall: incoming.internalDecisionCall, subagentFallback: incoming.subagentFallback,
         inboundTransport: incoming.inboundTransport, unattendedHttpTurn: incoming.agyAcpUnattendedHttpTurn,
       });
-      if (refusal) { emit({ type: "error", ...refusal }); return; }
+      if (refusal) {
+        debugProviderDiagnostic("agy-acp", "failure", { code: refusal.code });
+        emit({ type: "error", ...refusal });
+        return;
+      }
       if (incoming.abortSignal?.aborted) return;
 
+      if (!currentAuthority(parsed)) { emit(lostAuthority()); return; }
       const summary = parsed._agyAcpSummaryTurn ? isolatedSummaryInput(parsed) : undefined;
       const firstTurn = takeAgyFirstTurn(parsed);
       const historyAdmitted = takeAgyHistoryImport(parsed);
@@ -296,9 +316,9 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         let tools: Awaited<ReturnType<typeof stageClientTools>>;
         try {
           tools = await stageClientTools(parsed, workspace.tmp);
-        } catch {
+        } catch (error) {
           await cleanup(workspace);
-          emit(invalidRequest("agy_acp_tool_catalog", "The client tool catalog could not be prepared."));
+          emit(invalidRequest("agy_acp_tool_catalog", error instanceof AgyToolCatalogError ? error.message : "The client tool catalog could not be prepared."));
           return;
         }
         const executable = readAgyExecutable(binary);
@@ -319,6 +339,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           }
           version = refreshed;
         }
+        if (!currentAuthority(parsed)) { await cleanup(workspace); emit(lostAuthority()); return; }
         let store: ReturnType<typeof openAgySessionStore>;
         try { store = (deps.openSessionStore ?? openAgySessionStore)(getConfigDir()); } catch {
           await cleanup(workspace);
@@ -335,7 +356,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         }
         const lease = newSessionLease();
         try {
-          await driveTurn({ version: version.version, binary: executable.path, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history, historyAdmitted });
+          await driveTurn({ version: version.version, executable, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history, historyAdmitted });
         } finally {
           try { if (!summary && key) store.releasePreparation(key, lease); } finally { store.close(); }
         }
@@ -347,7 +368,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
   };
 
   async function driveTurn(turn: {
-    version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; binary: string; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
+    version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; executable: AgyExecutable; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
     emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
     store: ReturnType<typeof openAgySessionStore>; key: string; lease: string; firstTurn: boolean; summary?: string; history?: AgyHistoryImport;
     historyAdmitted?: () => boolean;
@@ -400,7 +421,19 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       emit(sessionFailure("agy_acp_session_conflict", "Cannot continue this ACP session with the current history, account, or pending turn. To start over, explicitly open a new conversation with a new thread ID."));
       return;
     }
-    let promptInput = history?.current ?? input;
+    // Fit only the selected outbound suffix; the verified archive and SQLite cursor
+    // must remain tied to the original request, even on missing-session rebuild.
+    let promptInput: OcxParsedRequest;
+    try { promptInput = await fitAcpImages(history?.current ?? input, incoming.abortSignal); } catch {
+      await cleanup(workspace);
+      if (!incoming.abortSignal?.aborted) emit(invalidRequest("unsupported_input_modality", "The inline images could not be prepared for the ACP prompt."));
+      return;
+    }
+    if (incoming.abortSignal?.aborted || !currentAuthority(parsed)) {
+      await cleanup(workspace);
+      if (!incoming.abortSignal?.aborted) emit(lostAuthority());
+      return;
+    }
     let rotationFrom = rotation ? binding?.id ?? undefined : undefined;
     if (binding?.id) {
       let acquired: boolean;
@@ -415,9 +448,20 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
         return;
       }
     }
+    // Image fitting can wait for a decoder while the selected profile or CLI changes.
+    if (agyCatalogSelection()?.authority !== profileScope) {
+      await cleanup(workspace);
+      emit(sessionFailure("agy_acp_session_conflict", "The selected Antigravity account changed during startup. No prompt was sent."));
+      return;
+    }
+    if (readAgyExecutable(turn.executable.path)?.identity !== turn.executable.identity) {
+      await cleanup(workspace);
+      emit(failure("agy_acp_unavailable", "the Antigravity CLI changed during startup"));
+      return;
+    }
     let child: AgyAcpChild;
     try {
-      child = spawnChild(turn.binary, [...AGY_ACP_ARGS, ...profile.args], { cwd: workspace.dir, env: { ...agyAcpNetworkEnv(workspace, provider), ...profile.env } });
+      child = spawnChild(turn.executable.path, [...AGY_ACP_ARGS, ...profile.args], { cwd: workspace.dir, env: { ...agyAcpNetworkEnv(workspace, provider), ...profile.env } });
     } catch (err) {
       await cleanup(workspace);
       if (err instanceof InvalidProviderEgressError) {
@@ -459,8 +503,9 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let usage: OcxUsage | undefined;
     let importedUsage: OcxUsage | undefined;
     let allImportUsageReported = true;
-    let pendingTool: ReturnType<typeof tools.capture>;
+    const pendingTools = new Map<string, NonNullable<ReturnType<typeof tools.capture>>>();
     let pendingToolSettleScheduled = false;
+    let toolDrainTimer: ReturnType<typeof setTimeout> | undefined;
     const permissionCancelledCalls = new Set<string>();
     const rejectedToolCalls = new Set<string>();
     type DeferredPromptOutcome =
@@ -503,6 +548,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       settled = true;
       descriptionAbort?.abort();
       clearTimeout(turnTimer);
+      clearTimeout(toolDrainTimer);
       incoming.abortSignal?.removeEventListener("abort", onAbort);
       const reaped = cleanup(workspace, spawnFailed ? undefined : child).catch(error => {
         // The reaper warns and retains the workspace. Keep an existing dispatch refusal.
@@ -510,13 +556,14 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       });
       try { stdout?.destroy(); } catch { /* already closed */ }
       void reaped.finally(() => {
-        if (!aborted && !incoming.abortSignal?.aborted && terminal) {
+        if (!aborted && !incoming.abortSignal?.aborted && terminal && currentAuthority(parsed)) {
           invalidEnvelope.flush();
           quotaBanner.flush();
           output.flush();
         }
       }).then(() => {
         if (!aborted && !incoming.abortSignal?.aborted && terminal) {
+          if (!currentAuthority(parsed)) { emit(lostAuthority()); resolveTurn(); return; }
           let result = terminal;
           const nativeReadDenied = nativeReadPermissionCancelled && !answer.trim() && ((terminal.type === "done" && !terminal.stopReason)
             || (terminal.type === "error" && terminal.code === "agy_acp_cancelled"));
@@ -548,15 +595,17 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           } else if (!summary && (terminal.type === "done" || acknowledgedFailure) && sessionId
             && (!rotationFrom || terminal.type === "done" || nativeReadDenied)) {
             // A confirmed stop after our permission denial can commit the replacement without a successful answer.
-            const tool = terminal.type === "done" && terminal.stopReason === "tool_use" ? pendingTool : undefined;
-            const call = tool?.events.find(event => event.type === "tool_call_start");
+            const batch = terminal.type === "done" && terminal.stopReason === "tool_use" ? [...pendingTools.values()] : [];
+            // Apply serial choice after reconciling failures, before persisting or emitting any IDs.
+            if (parsed.options.parallelToolCalls === false && batch.length > 1) batch.length = 1;
             try {
+              const bindings = batch.map(tool => ({ host: tool.hostId, native: tool.id }));
               const cursor = sessionCursor(parsed.context.messages, answer,
-                tool && call ? { host: call.id, native: tool.id } : undefined, acknowledgedFailure);
+                bindings.length > 1 ? bindings : bindings[0], acknowledgedFailure);
               const saved = rotationFrom ? store.settleRotation(key, lease, rotationFrom, sessionId, cursor, history ? "sending" : "preparing")
                 : store.settlePrompt(key, lease, cursor);
               if (!saved) throw new Error("session changed");
-              for (const event of tool?.events ?? []) emit(event);
+              for (const tool of batch) for (const event of tool.events) emit(event);
             } catch {
               result = sessionFailure("agy_acp_session_store", "The ACP session ID was retained, but turn state could not be saved.");
             }
@@ -643,7 +692,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     function currentPrompt(): AcpPromptBlock[] {
       const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemPromptMode,
         tools.instruction, !!resumeId || !!summary || rotation || !!history,
-        summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined);
+        summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined,
+        stats => debugProviderDiagnostic("agy-acp", "prompt-budget", { ...stats }));
       if (!allowsImage && prompt.some(block => block.type === "image")) throw new UnsupportedAcpMedia("This ACP session did not advertise image input.");
       return prompt;
     }
@@ -673,6 +723,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             if (incoming.abortSignal?.aborted) return onAbort();
             if (!checkSelectedModel() || !checkSelectedThinking()) return;
             if (!stdin || stdin.destroyed || stdin.writableEnded) return fail("agy_acp_protocol", "prompt pipe closed");
+            if (!currentAuthority(parsed)) return finish(lostAuthority());
             incoming.beforePhysicalSend?.();
             if (permit && !permit.use()) return refuse(new SendBudgetExhaustedError());
             try {
@@ -762,6 +813,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     function openInitializedSession(): void {
       if (settled) return;
       if (incoming.abortSignal?.aborted) return onAbort();
+      if (!currentAuthority(parsed)) return finish(lostAuthority());
       if (history) {
         // Validate the last message before sending any of the archive.
         try {
@@ -899,24 +951,35 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       if (terminal.kind === "aborted") return finish(undefined, true);
       if (terminal.kind === "error") {
         // agy can acknowledge our cancelled permission in the same read as its captured call.
-        if (terminal.code === "agy_acp_cancelled" && pendingTool && permissionCancelledCalls.has(pendingTool.id)) {
+        if (terminal.code === "agy_acp_cancelled" && (permissionCancelledCalls.size || toolDrainTimer)) {
           deferredPromptOutcome = { kind: "cancelled" };
-          return;
+          return schedulePendingToolSettle();
         }
         return finish(failure(terminal.code), false, undefined,
           terminal.code === "agy_acp_turn_limit" || terminal.code === "agy_acp_cancelled");
       }
       if (terminal.kind === "refusal") return finish({ type: "incomplete", reason: "content_filter", retryable: false, usage: finalUsage }, false, undefined, true);
-      if (pendingTool) {
+      if (pendingTools.size) {
         deferredPromptOutcome = { kind: "done", stopReason: terminal.stopReason, usage: finalUsage };
-        return; // The captured call settles after this batch of frames.
+        return schedulePendingToolSettle();
       }
       if (!terminal.stopReason) {
         if (invalidEnvelope.finish()) return finish(invalidRequest("agy_acp_upstream_invalid_argument", "Antigravity CLI (ACP) reported an invalid upstream request."), false, undefined, true);
-        if (quotaBanner.finishAsQuotaExhausted()) return finish({ type: "error", status: 429, errorType: "rate_limit_error",
-          code: AGY_ACP_QUOTA_EXHAUSTED_CODE, message: AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, retryable: false }, false, undefined, true);
+        if (quotaBanner.finishAsQuotaExhausted()) {
+          debugProviderDiagnostic("agy-acp", "failure", { code: AGY_ACP_QUOTA_EXHAUSTED_CODE });
+          return finish({ type: "error", status: 429, errorType: "rate_limit_error",
+            code: AGY_ACP_QUOTA_EXHAUSTED_CODE, message: AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, retryable: false }, false, undefined, true);
+        }
       }
       finish({ type: "done", ...(finalUsage ? { usage: finalUsage } : {}), ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}) });
+    }
+
+    function finishToolDrain(): void {
+      if (settled || incoming.abortSignal?.aborted) return;
+      if (!currentAuthority(parsed)) return finish(lostAuthority());
+      if (!pendingTools.size) return fail("agy_acp_cancelled");
+      if (!checkSelectedModel() || !checkSelectedThinking()) return;
+      finish({ type: "done", stopReason: "tool_use", endTurn: false, usage: finalPromptUsage() });
     }
 
     function schedulePendingToolSettle(): void {
@@ -925,9 +988,14 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       queueMicrotask(() => {
         pendingToolSettleScheduled = false;
         if (settled || incoming.abortSignal?.aborted) return;
-        if (pendingTool) {
-          if (!checkSelectedModel() || !checkSelectedThinking()) return;
-          finish({ type: "done", stopReason: "tool_use", endTurn: false, usage: finalPromptUsage() });
+        if (pendingTools.size) {
+          if (deferredPromptOutcome) return finishToolDrain();
+          // A single model step can span multiple pipe reads. Stop generation and
+          // collect announced siblings through the prompt reply, never indefinitely.
+          if (!toolDrainTimer && sessionId) {
+            toolDrainTimer = setTimeout(finishToolDrain, 750);
+            send(sessionCancelFrame(sessionId));
+          }
           return;
         }
         const deferred = deferredPromptOutcome;
@@ -944,10 +1012,11 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       const id = typeof record?.toolCallId === "string" ? record.toolCallId : undefined;
       const status = record?.status;
       if (id) {
-        if (status === "failed" || (status === "cancelled" && !permissionCancelledCalls.has(id))) {
+        const cancelledByUs = permissionCancelledCalls.has(id) || (toolDrainTimer && pendingTools.has(id));
+        if (status === "failed" || (status === "cancelled" && !cancelledByUs)) {
           rejectedToolCalls.add(id);
           permissionCancelledCalls.delete(id);
-          if (pendingTool?.id === id) pendingTool = undefined;
+          pendingTools.delete(id);
           return true;
         }
         if (rejectedToolCalls.has(id)) return true;
@@ -955,18 +1024,17 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       if (deferredPromptOutcome) return false;
       const captured = tools.capture(call);
       if (!captured || !checkSelectedModel()) return false;
-      if (permission && (!pendingTool || pendingTool.id === captured.id)) {
-        permissionCancelledCalls.add(captured.id);
-      }
-      if (pendingTool) return true;
+      if (permission) permissionCancelledCalls.add(captured.id);
+      if (pendingTools.has(captured.id)) return true;
       invalidEnvelope.flush();
       quotaBanner.onNonTextActivity();
-      pendingTool = captured;
+      pendingTools.set(captured.id, captured);
       schedulePendingToolSettle();
       return true;
     }
 
     function handle(raw: unknown): void {
+      if (!currentAuthority(parsed)) return finish(lostAuthority());
       const frame = classifyFrame(raw);
       if (frame.kind === "invalid") return fail("agy_acp_protocol", "malformed frame");
       if (frame.kind === "request") {

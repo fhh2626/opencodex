@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createKiroAdapter } from "../../src/adapters/kiro";
+import { agyAcpThreadId } from "../../src/adapters/agy-acp/continuation";
 import { ADAPTER_REGISTRY } from "../../src/adapters/registry";
+import { runWithRequestPeer } from "../../src/lib/request-peer-scope";
+import { handleResponses } from "../../src/server/responses";
 import { parseRequest } from "../../src/responses/parser";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../src/responses/turn-termination";
 import { conversationIdFromResponsesRequest } from "../../src/server/request-log-conversation";
@@ -18,6 +21,106 @@ beforeEach(() => {
 afterEach(() => {
   releaseSpendHome?.();
   releaseSpendHome = undefined;
+});
+
+test.each([false, true])("a recovered parent turn preserves durable ACP identity and its live authority (veto=%s)", async veto => {
+  const config = routedConfig({ enabled: true });
+  const model = "gemini-3.8-flash";
+  config.providers.acp = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp", models: [model] };
+  const thread = "fixture-parent";
+  const turnAbort = new AbortController();
+  const headers = codexHeaders("acct-caller", { "thread-id": thread, "content-type": "application/json" });
+  headers.delete("x-openai-subagent");
+  const input = [
+    { type: "function_call", call_id: "call_fixture", name: "fixture_tool", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_fixture", output: "fixture result" },
+    {
+      type: "agent_message", author: "/root/worker", recipient: "/root",
+      content: [{ type: "input_text", text: FINAL_ANSWER_ENVELOPE.replace("Sender: /root", "Sender: /root/worker") },
+        { type: "encrypted_content", encrypted_content: FERNET_TASK }],
+    },
+  ];
+  let recoveries = 0;
+  globalThis.fetch = (async () => { recoveries++; return new Response(recoverySse("Fixture final answer.")); }) as typeof fetch;
+  const create = ADAPTER_REGISTRY["agy-acp"].create;
+  let observed: OcxParsedRequest | undefined;
+  const factory = spyOn(ADAPTER_REGISTRY["agy-acp"], "create").mockImplementation((provider, context) => ({
+    ...create(provider, context),
+    async runTurn(parsed, _incoming, emit) {
+      observed = parsed;
+      emit({ type: "done" });
+    },
+  }));
+  try {
+    const req = new Request("http://localhost/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: `acp/${model}`, input, stream: false }) });
+    const response = await runWithRequestPeer({ local: true }, () => handleResponses(req, config, { model: "", provider: "" }, {
+      inboundTransport: "websocket", admission: { kind: "loopback", source: "loopback" },
+      abortSignal: turnAbort.signal, agyAcpThreadId: veto ? null : thread,
+    }));
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(body).not.toContain(FERNET_TASK);
+    expect(recoveries).toBe(1);
+    expect(observed?._agyAcpPrincipalSeed).toBeDefined();
+    expect(Object.hasOwn(observed!, "_agyAcpThreadId")).toBe(true);
+    if (veto) {
+      expect(observed?._codexOwnThreadId).toBe(thread);
+      expect(agyAcpThreadId(observed!)).toBeUndefined();
+      expect(observed?._agyAcpContinuationAuthority).toBeUndefined();
+      return;
+    }
+    expect(observed?._agyAcpThreadId).toBe(thread);
+    const authority = observed?._agyAcpContinuationAuthority;
+    expect(authority).toMatchObject({ seed: observed!._agyAcpPrincipalSeed, thread });
+    expect(authority?.current()).toBe(true);
+    turnAbort.abort();
+    expect(authority?.current()).toBe(false);
+  } finally {
+    factory.mockRestore();
+  }
+});
+
+test("durable ACP ownership is not socket-owned, while a frame veto withholds thread identity", async () => {
+  const config = routedConfig({ enabled: true });
+  const model = "gemini-3.8-flash";
+  config.providers.acp = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp", models: [model] };
+  const thread = "fixture-parent";
+  const headers = codexHeaders("acct-caller", { "thread-id": thread, "content-type": "application/json" });
+  headers.delete("x-openai-subagent");
+  const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "fixture request" }] }];
+  const create = ADAPTER_REGISTRY["agy-acp"].create;
+  const seen: OcxParsedRequest[] = [];
+  const factory = spyOn(ADAPTER_REGISTRY["agy-acp"], "create").mockImplementation((provider, context) => ({
+    ...create(provider, context),
+    async runTurn(parsed, _incoming, emit) {
+      seen.push(parsed);
+      emit({ type: "done" });
+    },
+  }));
+  try {
+    const requestFor = () => new Request("http://localhost/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: `acp/${model}`, input, stream: false }) });
+    const call = (options: { inboundTransport?: "websocket"; agyAcpThreadId?: string | null } = {}) => runWithRequestPeer({ local: true }, () => handleResponses(requestFor(), config, { model: "", provider: "" }, {
+      admission: { kind: "loopback", source: "loopback" }, ...options,
+    }));
+    const http = await call({});
+    expect(http.status).toBe(200);
+    await http.text();
+    const vetoed = await call({ inboundTransport: "websocket", agyAcpThreadId: null });
+    expect(vetoed.status).toBe(200);
+    await vetoed.text();
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!._agyAcpPrincipalSeed).toBeDefined();
+    expect(seen[0]!._agyAcpThreadId).toBe(thread);
+    expect(seen[0]!._agyAcpContinuationAuthority?.current()).toBe(true);
+    // HTTP and an authorized reconnect both resolve the same durable seed+thread. The vetoed
+    // branch reaches no durable namespace at all; it must import or start only with a new exact id.
+    expect(seen[1]!._agyAcpThreadId).toBeUndefined();
+    expect(seen[1]!._agyAcpContinuationAuthority).toBeUndefined();
+  } finally {
+    factory.mockRestore();
+  }
 });
 
 test("replay reuses admitted recovery after a tool result without another network call", async () => {

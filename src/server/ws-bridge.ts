@@ -7,6 +7,7 @@ import {
 } from "../codex/forward-transport-headers";
 import { isUntypedBareUpstreamError } from "./bare-upstream-error";
 import type { NativeResponseControl } from "./responses/native-response-control";
+import { codexTurnStartsNewHistory } from "../adapters/anthropic/per-message-effort";
 import type { ConnectionReplayScope } from "../responses/state/connection-scope";
 import type { HandleResponsesOptions } from "./responses/core-options";
 import type { ServerWebSocket } from "bun";
@@ -16,6 +17,7 @@ import type { CodexAuthContext } from "../codex/auth-context";
 import { headersForCodexAuthContext } from "../codex/auth-context";
 import type { ResponsesTerminalStatus } from "../bridge";
 import type { DataPlaneAdmission } from "./auth-cors";
+import { stableAgyAcpThreadId } from "./agy-acp-principal";
 import type { AdmissionLease, AdmissionReservation } from "../lib/admission";
 import { BoundedSseFrameBuffer, MAX_CLIENT_SSE_FRAME_BYTES } from "./sse-frame-buffer";
 import type { LinkTrafficFlow } from "../link/traffic";
@@ -25,6 +27,7 @@ import type { AudioSocketTarget } from "./audio-dictation";
 import type { CodexWebSocketActivity } from "../codex/websocket-activity";
 import { AGENT_ASSERTION_HEADER } from "../lib/authorization-scheme";
 import { isProxyError } from "../lib/client-error-body";
+import { isPlainObject } from "../lib/plain-data";
 import { responsesCompletionError } from "../lib/errors";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
 import { NativeContinuationRefusalError } from "./responses/native-continuation-refusal";
@@ -187,6 +190,52 @@ export function buildResponsesWsData(
     ...(admissionLease ? { admissionLease } : {}),
     ...(sessionLaneId ? { sessionLaneId } : {}),
   };
+}
+
+function turnMetadataRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Exact durable ACP thread owned by one frame. The upgrade headers stay pinned to the thread
+ * that opened the socket, so the frame's own metadata is authoritative when it consistently
+ * names one. `null` is a fail-closed veto: an explicit continuation selector, conflicting or
+ * malformed thread ids, a new history, or a fork that does not name its own thread must
+ * never append to the handshake thread. A consistently named different thread is returned as
+ * itself; durable principal+thread lookup then either resumes THAT conversation or leaves any
+ * first/history admission to the separate ordinary-wire gates, never borrowing the handshake session.
+ */
+export function agyAcpThreadIdForFrame(frame: Record<string, unknown>, headers: Headers): string | null {
+  if (frame.conversation != null || frame.previous_response_id != null || Object.hasOwn(frame, "stream_id")) return null;
+  if (codexTurnStartsNewHistory(frame, headers, "websocket")) return null;
+  const handshakeThread = stableAgyAcpThreadId(headers);
+  const metadata = isPlainObject(frame.client_metadata) ? frame.client_metadata : undefined;
+  const sources = [metadata, turnMetadataRecord(metadata?.[CODEX_TURN_METADATA_HEADER])]
+    .filter((source): source is Record<string, unknown> => source !== undefined);
+  const threadIds: string[] = [];
+  for (const source of sources) {
+    if (!Object.hasOwn(source, "thread_id")) continue;
+    const value = source.thread_id;
+    if (typeof value !== "string" || !value.trim()) return null;
+    const thread = value.trim();
+    if (threadIds.length && threadIds[0] !== thread) return null;
+    threadIds.push(thread);
+  }
+  for (const source of sources) {
+    if (source.forked_from_thread_id == null) continue;
+    const parent = source.forked_from_thread_id;
+    if (!threadIds[0] || typeof parent !== "string" || !parent.trim() || parent.trim() === threadIds[0]) return null;
+  }
+  if (threadIds[0]) return threadIds[0];
+  if (!handshakeThread) return null;
+  if (sources.some(source => typeof source.history_initialization === "string" && /fork/i.test(source.history_initialization))) return null;
+  return handshakeThread;
 }
 
 export class WsSendDroppedError extends Error {

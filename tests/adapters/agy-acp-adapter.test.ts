@@ -947,9 +947,11 @@ describe("agy acp turn", () => {
     let escaped = false;
     let reaped = false;
     let sentPrompt = false;
+    let preparingPrompt = false;
     const agent = script((frame, api, state) => {
       if (frame.method === "session/prompt") sentPrompt = true;
       if (frame.method !== "session/new") return;
+      preparingPrompt = true; // Image fitting inspects content before spawning the child.
       queueMicrotask(() => {
         try {
           api.reply(frame.id, { sessionId: "s1", configOptions: state.config });
@@ -962,7 +964,7 @@ describe("agy acp turn", () => {
     });
     await expect(run(agent, {
       parsed: parsed({ context: { messages: [{
-        role: "user", get content(): string { throw new RangeError("fixture serialization failure"); },
+        role: "user", get content(): string { if (!preparingPrompt) return "hi there"; throw new RangeError("fixture serialization failure"); },
       }] } }),
       describeAgyPromptImages: withDescription ? async () => { throw new Error("unexpected description call"); } : undefined,
       deps: { reap: async () => { reaped = true; } },
@@ -1287,7 +1289,7 @@ describe("agy acp use policy at runTurn", () => {
       expect(h.spawned).toBe(0);
       expect(h.probed).toBe(0);
       expect(terminal(h)).toEqual([expect.objectContaining({ type: "error", status: 403, errorType: "permission_error", code })]);
-      expect((terminal(h)[0] as { message: string }).message).toMatch(/Gemini API key or Vertex AI/);
+      expect((terminal(h)[0] as { message: string }).message).toContain("Gemini API key or Gemini Enterprise Agent Platform");
     }
   });
 
@@ -1647,13 +1649,13 @@ describe("host tools and multimodal replay", () => {
         if (deniedRead) {
           expect(prompts[2]!.params.prompt.at(-1)?.text).toBe(visiblePrompt);
           expect(terminal(result)).toMatchObject([{ type: "error", code: "agy_acp_native_read_denied", retryable: false,
-            usage: { inputTokens: 2700, outputTokens: 120, reasoningOutputTokens: 24 } }]);
+            usage: { inputTokens: 3334, outputTokens: 120, reasoningOutputTokens: 24 } }]);
         } else {
           expect(prompts[2]!.params.prompt).toEqual([
             { type: "text", text: expect.stringContaining("No client tools are available for this turn.") },
             { type: "text", text: visiblePrompt },
           ]);
-          expect(terminal(result)).toMatchObject([{ type: "done", usage: { inputTokens: 2700, outputTokens: 120,
+          expect(terminal(result)).toMatchObject([{ type: "done", usage: { inputTokens: 3539, outputTokens: 120,
             cachedInputTokens: 800, cacheReadInputTokens: 800, cacheCreationInputTokens: 39, reasoningOutputTokens: 24 } }]);
           request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "replacement answer" }], timestamp: 3 });
         }
@@ -1688,7 +1690,7 @@ describe("host tools and multimodal replay", () => {
       return true;
     }), { parsed: withTool(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
     expect(terminal(result)).toMatchObject([{ type: "done", stopReason: "tool_use", usage: {
-      inputTokens: 90, outputTokens: 10, cachedInputTokens: 40, contextTotalTokens: 1000,
+      inputTokens: 130, outputTokens: 10, cachedInputTokens: 40, contextTotalTokens: 1000,
     } }]);
   });
 

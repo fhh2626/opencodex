@@ -1,4 +1,5 @@
 import { nativeSteeringUnavailableReason, nativeResponseControlMode, type NativeResponseControl } from "../responses/native-response-control";
+import { proxyErrorCode } from "../../lib/client-error-body";
 import { NativeInjectionChannel } from "../responses/native-injection";
 import { NativeSteeringChannel, NativeSteeringError } from "../responses/native-steering";
 import { createNativeSteeringLogObserver } from "../responses/native-steering-log";
@@ -26,6 +27,7 @@ import {
   buildWarmupCompletionFrames,
   buildWsErrorFrame,
   buildWsTurnForwardHeaders,
+  agyAcpThreadIdForFrame,
   selectForwardHeaders,
   sendJsonFrame,
   buildResponsesWsData,
@@ -296,6 +298,7 @@ export function createWebsocketHandler(
         // leave stale invalidation ownership behind.
         updateCodexWebSocketAuthContext(ws, undefined);
 
+        const agyAcpThreadId = ws.data.link ? null : agyAcpThreadIdForFrame(frame, ws.data.headers ?? new Headers());
         if (frame.generate === false) {
           for (const payload of buildWarmupCompletionFrames(frame)) {
             if (!isCurrent()) return;
@@ -401,6 +404,7 @@ export function createWebsocketHandler(
               ...(!replayPrincipal && ws.data.shadowFollowLocalScope ? { shadowFollowLocalScope: ws.data.shadowFollowLocalScope } : {}),
               ...(replayScope ? { replayScope } : {}),
               agyAcpPrincipalSeed,
+              agyAcpThreadId,
               agyAcpDisallowFirstTurn: ws.data.agyAcpDisallowFirstTurn,
               agyAcpDisallowHistoryImport: ws.data.agyAcpDisallowHistoryImport,
               forceEmptyResponseId: true,
@@ -443,11 +447,15 @@ export function createWebsocketHandler(
                 });
               },
             });
-            if (!logged) finalizeLog(turnAbort.signal.aborted ? 499 : response.status);
+            if (!logged) {
+              if (!turnAbort.signal.aborted && isCurrent()) logCtx.errorCode = proxyErrorCode(response) ?? logCtx.errorCode;
+              finalizeLog(turnAbort.signal.aborted ? 499 : response.status);
+            }
           } catch (err) {
             if (!isCurrent()) return;
             try {
               if (err instanceof CodexAccountCooldownError) {
+                if (err instanceof CodexMainAccountHardLockError) logCtx.errorCode = "usage_limit_reached";
                 finalizeLog(429);
                 // Codex Desktop rides this WS transport, so it must carry the same
                 // actionable text as HTTP; a frame has no headers, hence message-only.

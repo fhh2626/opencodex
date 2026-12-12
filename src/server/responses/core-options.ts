@@ -141,6 +141,8 @@ export interface HandleResponsesOptions {
   policyFallbackCandidate?: { provider: string; model: string };
   /** Internal routed-compaction recovery: one logical request, one emergency target. */
   compactionRecoveryAttempted?: boolean;
+  /** Provider admitted by the recovery parent for its single child. */
+  compactionRecoveryTargetProvider?: string;
   compactionRecoveryPermit?: SingleUseDispatchPermit;
   compactionRecoveryKind?: "compaction-v1" | "compaction-v2";
   onCompactionRecoveryRoute?: (route: RouteResult) => void;
@@ -184,6 +186,11 @@ export interface HandleResponsesOptions {
    * ingress drops caller credential headers. Never populated from client data.
    */
   agyAcpPrincipalSeed?: string | null;
+  /**
+   * Exact ACP conversation selected by ingress after frame thread/fork analysis. `null` vetoes
+   * every stale or ambiguous handshake identity; never populate either form from client data here.
+   */
+  agyAcpThreadId?: string | null;
   /** Ingress saw a retry or other non-ordinary provenance before translating the request. */
   agyAcpDisallowFirstTurn?: boolean;
   /** The original bridge or upgrade request carried the legacy ACP creation header. */

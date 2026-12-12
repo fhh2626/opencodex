@@ -84,7 +84,8 @@ process.stdin.on("data", (chunk: string) => {
         if (prompt.includes("fixture bad history acknowledgement")) update("agent_message_chunk", "do not relay this history reply");
         else update("agent_message_chunk", "OCX_HISTORY_RECEIVED");
         write({ jsonrpc: "2.0", method: "session/update", params: { sessionId: frame.params.sessionId,
-          update: { sessionUpdate: "usage_update", used: 10_000 * archived, size: 1_048_576 } } });
+          update: { sessionUpdate: "usage_update", used: 10_000 * archived,
+            size: prompt.includes("fixture low remaining context") ? 20_000 : 1_048_576 } } });
         write({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 25 } } });
         continue;
       }

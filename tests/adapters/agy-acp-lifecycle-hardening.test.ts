@@ -1,4 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as profiles from "../../src/adapters/agy-acp/profiles";
+import { openAgySessionStore } from "../../src/adapters/agy-acp/continuation";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { classifyFrame } from "../../src/adapters/agy-acp/acp";
 import { errorCode, parsed, run, script, terminal } from "../fixtures/agy-acp/harness";
 
@@ -24,6 +30,57 @@ describe("headless authentication", () => {
     const h = await run(script((frame, api) => { if (frame.method === "initialize") { api.error(frame.id, -32603, "private"); return true; } }));
     expect(errorCode(h)).toBe("agy_acp_protocol");
   });
+});
+
+test("a CLI replaced while preparing outbound images cannot use the old version verdict", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocx-agy-update-"));
+  try {
+    const binary = join(root, "fake-agy");
+    writeFileSync(binary, "original");
+    const request = parsed();
+    let replaced = false;
+    request.context.messages = [{ role: "user", timestamp: 0, content: [{ type: "image",
+      get imageUrl() {
+        // Run between fitAcpImages reading the attachment and the awaiting driver resuming.
+        if (!replaced) queueMicrotask(() => { writeFileSync(binary, "new version"); replaced = true; });
+        return "data:image/png;base64,AQ==";
+      },
+    }] }];
+    const result = await run(script(undefined, { image: true }), { parsed: request, deps: { resolveBinary: () => binary } });
+    expect(replaced).toBe(true);
+    expect(result.probed).toBe(1);
+    expect(result.spawned).toBe(0);
+    expect(errorCode(result)).toBe("agy_acp_unavailable");
+    expect(result.removed).toBe(true);
+  } finally { await removeTreeWithRetry(root); }
+});
+
+test("a profile change during image preparation blocks resume and releases the original lease", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ocx-agy-profile-"));
+  let authority = "fixture-original";
+  const selection = spyOn(profiles, "agyCatalogSelection").mockImplementation(() => ({ name: "default", authority }));
+  try {
+    const request = parsed({ _agyAcpThreadId: crypto.randomUUID() });
+    const opts = { parsed: request, deps: { openSessionStore: () => openAgySessionStore(root) } };
+    const agent = script(undefined, { image: true, resume: true });
+    expect(terminal(await run(agent, opts))).toMatchObject([{ type: "done" }]);
+    let change = true;
+    request.context.messages.push({ role: "assistant", content: [{ type: "text", text: "hello" }], timestamp: 1 },
+      { role: "user", timestamp: 2, content: [{ type: "image", get imageUrl() {
+        if (change) queueMicrotask(() => { authority = "fixture-replaced"; });
+        return "data:image/png;base64,AQ==";
+      } }] });
+    const rejected = await run(agent, opts);
+    expect(authority).toBe("fixture-replaced");
+    expect(rejected.spawned).toBe(0);
+    expect(errorCode(rejected)).toBe("agy_acp_session_conflict");
+    expect(rejected.removed).toBe(true);
+    change = false;
+    authority = "fixture-original";
+    const resumed = await run(agent, opts);
+    expect(resumed.sent.find(frame => frame.method === "session/resume")?.params.sessionId).toBe("s1");
+    expect(terminal(resumed)).toMatchObject([{ type: "done" }]);
+  } finally { selection.mockRestore(); await removeTreeWithRetry(root); }
 });
 
 test("harness failure interrupts the turn without exposing stderr", async () => {

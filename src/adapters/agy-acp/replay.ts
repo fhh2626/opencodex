@@ -37,11 +37,19 @@ function toolExcerpt(text: string, budget: number, images?: RegExp): string | un
   return buf.toString("utf8", 0, left) + marker + middle.join("") + buf.toString("utf8", right);
 }
 
-export function renderReplay(blocks: ReplayBlock[], budget: number, images?: RegExp): string {
+export interface AcpPromptStats {
+  ingressBytes: number; promptBytes: number; budgetBytes: number; blocksTotal: number; blocksKept: number;
+  blocksDropped: number; blocksClipped: number; latestUserPreserved: boolean;
+  latestUserClipped: boolean; images: number;
+}
+
+export function renderReplay(blocks: ReplayBlock[], budget: number, images?: RegExp, latestUser = -1,
+  onClipped?: (stats: AcpPromptStats) => void): string {
   if (!blocks.length) blocks = [{ text: "(empty)", required: true }];
   const bytes = blocks.map(b => Buffer.byteLength(b.text));
-  if (bytes.reduce((sum, n) => sum + n, 0) + 2 * (blocks.length - 1) <= budget) return blocks.map(b => b.text).join("\n\n");
-  const header = (count: number) => `[History shortened: ${count} message blocks omitted.]\n`;
+  const ingressBytes = bytes.reduce((sum, n) => sum + n, 0) + 2 * (blocks.length - 1);
+  if (ingressBytes <= budget) return blocks.map(b => b.text).join("\n\n");
+  const header = (count: number) => `[truncated]\n[History shortened: ${count} message blocks omitted.]\n`;
   let remaining = budget - Buffer.byteLength(header(blocks.length)) + 2;
   const kept = new Map<number, string>();
   const groups = new Map<number, number[]>();
@@ -52,21 +60,29 @@ export function renderReplay(blocks: ReplayBlock[], budget: number, images?: Reg
   }
   const required = new Set<number>();
   for (const g of groups.values()) if (g.some(i => blocks[i]!.required)) for (const i of g) required.add(i);
-  const tail = blocks.length - 1;
+  // Only the final exchange may be excerpted. Reserve the full instructions and
+  // short results first, then share the remaining space across larger siblings.
+  let exchange = blocks.length;
+  while (exchange > 0 && blocks[exchange - 1]!.toolResult) exchange--;
+  const results: number[] = [];
   for (const i of required) {
-    if (i === tail && blocks[i]!.toolResult) continue;
+    if (i >= exchange) { results.push(i); continue; }
     kept.set(i, blocks[i]!.text); remaining -= bytes[i]! + 2;
   }
   if (remaining < 0) throw new AcpPromptTooLarge();
-  if (required.has(tail) && blocks[tail]!.toolResult) {
-    let text = blocks[tail]!.text;
-    if (bytes[tail]! + 2 > remaining) {
+  let blocksClipped = 0;
+  results.sort((a, b) => bytes[a]! - bytes[b]!);
+  for (const [index, i] of results.entries()) {
+    let text = blocks[i]!.text;
+    const share = Math.floor(remaining / (results.length - index)) - 2;
+    if (bytes[i]! > share) {
       // Never separate an image marker from its attachment or corrupt a marker by slicing it.
-      const excerpt = toolExcerpt(text, Math.floor((remaining - 2) * 0.8), images) ?? toolExcerpt(text, remaining - 2, images);
+      const excerpt = toolExcerpt(text, Math.floor(share * 0.8), images) ?? toolExcerpt(text, share, images);
       if (!excerpt) throw new AcpPromptTooLarge();
       text = excerpt;
+      blocksClipped++;
     }
-    kept.set(tail, text); remaining -= Buffer.byteLength(text) + 2;
+    kept.set(i, text); remaining -= Buffer.byteLength(text) + 2;
   }
   const candidates = [...groups.values()].reverse().filter(g => !required.has(g[0]!));
   for (const anchor of [true, false]) for (const group of candidates) {
@@ -76,5 +92,13 @@ export function renderReplay(blocks: ReplayBlock[], budget: number, images?: Reg
     remaining -= cost;
     for (const i of group) kept.set(i, blocks[i]!.text);
   }
-  return header(blocks.length - kept.size) + blocks.flatMap((_, i) => kept.has(i) ? [kept.get(i)!] : []).join("\n\n");
+  const result = header(blocks.length - kept.size) + blocks.flatMap((_, i) => kept.has(i) ? [kept.get(i)!] : []).join("\n\n");
+  onClipped?.({
+    ingressBytes, promptBytes: Buffer.byteLength(result), budgetBytes: budget, blocksTotal: blocks.length,
+    blocksKept: kept.size, blocksDropped: blocks.length - kept.size,
+    blocksClipped,
+    latestUserPreserved: kept.has(latestUser), latestUserClipped: false,
+    images: images ? Array.from(result.matchAll(images)).length : 0,
+  });
+  return result;
 }

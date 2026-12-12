@@ -17,11 +17,144 @@ import { join } from "node:path";
 import { contextRelayActivated } from "../../src/codex/context-compat";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { buildResponsesWsData } from "../../src/server/ws-bridge";
-import type { OcxConfig } from "../../src/types";
+import { agyAcpThreadIdForFrame, buildResponsesWsData } from "../../src/server/ws-bridge";
+import { isAgyAcpPrincipalSeedCurrent, resolveAgyAcpPrincipalSeed } from "../../src/server/agy-acp-principal";
+import { captureAgyAcpIngress } from "../../src/server/responses/agy-acp-preflight";
+import { linkAdvisorPlanConfig } from "../../src/server/responses/advisor-plan-slot";
+import { parsed as acpRequest, run, script, errorCode } from "../fixtures/agy-acp/harness";
+import { PI_SUMMARY_INSTRUCTION } from "../../src/adapters/agy-acp/compaction";
+import type { HandleResponsesOptions } from "../../src/server/responses/core-options";
+import type { OcxConfig, OcxParsedRequest } from "../../src/types";
 import { OPENAI_PROVIDER_TIER_VERSION } from "../../src/types";
 import { DEFAULT_SUBAGENT_MODELS, SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+
+const ACP_THREAD = "fixture-thread";
+const acpHeaders = () => new Headers({ "thread-id": ACP_THREAD });
+const turnMetadata = (value: Record<string, unknown>) => ({ "x-codex-turn-metadata": JSON.stringify(value) });
+
+describe("durable ACP frame thread identity", () => {
+  const vetoed: Array<[string, Record<string, unknown>]> = [
+    ["conflicting thread ids", { client_metadata: { thread_id: "other-thread", ...turnMetadata({ thread_id: ACP_THREAD }) } }],
+    ["a fork of the handshake thread without its own id", { client_metadata: turnMetadata({ forked_from_thread_id: ACP_THREAD }) }],
+    ...["WarmFork", "ColdFork", "warm_fork", "cold_fork"].map(kind =>
+      [`a ${kind} turn without its own thread`, { client_metadata: turnMetadata({ history_initialization: kind }) }] as [string, Record<string, unknown>]),
+    ["a fork naming its parent as its thread", { client_metadata: turnMetadata({ thread_id: ACP_THREAD, forked_from_thread_id: ACP_THREAD }) }],
+    ["a parent named in another metadata source", { client_metadata: { thread_id: "other", ...turnMetadata({ forked_from_thread_id: " other " }) } }],
+    ["a fork without its own thread and a different parent", { client_metadata: { forked_from_thread_id: "other" } }],
+    ["a new history", { client_metadata: turnMetadata({ history_initialization: "New" }) }],
+    ["a conversation selector", { conversation: "fixture-conversation" }],
+    ["a previous response selector", { previous_response_id: "fixture-response" }],
+    ["a stream selector", { stream_id: "fixture-stream" }],
+    ["a malformed thread id", { client_metadata: { thread_id: 42 } }],
+  ];
+  test.each(vetoed)("%s cannot borrow the handshake thread", (_name, frame) => {
+    expect(agyAcpThreadIdForFrame(frame, acpHeaders())).toBeNull();
+  });
+
+  const retained: Array<[string, Record<string, unknown>, string]> = [
+    ["an ordinary frame", {}, ACP_THREAD],
+    ["its own client_metadata thread", { client_metadata: { thread_id: ACP_THREAD } }, ACP_THREAD],
+    ["a ColdResume turn", { client_metadata: turnMetadata({ thread_id: ACP_THREAD, history_initialization: "ColdResume" }) }, ACP_THREAD],
+    ["a forked thread's own follow-up", { client_metadata: turnMetadata({ thread_id: ACP_THREAD, parent_thread_id: "fixture-parent", forked_from_thread_id: "fixture-parent" }) }, ACP_THREAD],
+    ["a consistently named different thread", { client_metadata: { thread_id: "other-thread", ...turnMetadata({ thread_id: "other-thread" }) } }, "other-thread"],
+    ["a fork naming its own new thread", { client_metadata: turnMetadata({ thread_id: "forked-thread", history_initialization: "WarmFork", forked_from_thread_id: ACP_THREAD }) }, "forked-thread"],
+  ];
+  test.each(retained)("%s uses only that exact durable thread", (_name, frame, expected) => {
+    expect(agyAcpThreadIdForFrame(frame, acpHeaders())).toBe(expected);
+  });
+
+  test("conflicting wire identities and a missing identity fail closed", () => {
+    expect(agyAcpThreadIdForFrame({}, new Headers({ "thread-id": ACP_THREAD, session_id: "different" }))).toBeNull();
+    expect(agyAcpThreadIdForFrame({}, new Headers())).toBeNull();
+    expect(agyAcpThreadIdForFrame({}, new Headers({ session_id: ACP_THREAD }))).toBe(ACP_THREAD);
+  });
+
+  test("the upgrade payload carries the durable seed and no socket-owned resume object", () => {
+    const admission = { kind: "loopback", source: "loopback" } as const;
+    const payload = buildResponsesWsData(acpHeaders(), admission, undefined, undefined, undefined, undefined, undefined, "fixture-seed");
+    expect(payload.agyAcpPrincipalSeed).toBe("fixture-seed");
+    expect("acpResumeConnection" in payload).toBe(false);
+  });
+});
+
+describe("durable ACP admission authority", () => {
+  test("a keyed seed is revoked with its credential and never falls back to home-local", () => {
+    const config = remoteConfig();
+    const keys = config.apiKeys!;
+    const req = request({ "x-opencodex-api-key": keys[0]!.key, "thread-id": ACP_THREAD });
+    const admission = resolveResponsesApiAuth(req, config) ?? undefined;
+    const seed = resolveAgyAcpPrincipalSeed(req, config, admission);
+    expect(seed).toBeDefined();
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(true);
+    config.apiKeys = [];
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(false);
+    const stamped = stampAgyForTest({ admission, agyAcpPrincipalSeed: null }, req, config);
+    expect(stamped._agyAcpPrincipalSeed).toBeUndefined();
+    expect(stamped._agyAcpContinuationAuthority).toBeUndefined();
+    config.apiKeys = keys;
+  });
+
+  test.each(["Messages", "summary"])("%s rechecks the live key list before dispatch and settlement", async kind => {
+    for (const stage of ["session/new", "session/prompt"]) {
+      const live = loopbackConfig();
+      const summary = kind === "summary";
+      const view = summary ? live : linkAdvisorPlanConfig(live, { ...live });
+      const req = request({ "x-opencodex-api-key": live.apiKeys![0]!.key });
+      const admission = resolveResponsesApiAuth(req, live) ?? undefined;
+      const content = "<conversation>\nfixture\n</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nSummary";
+      const body = summary ? { instructions: `${PI_SUMMARY_INSTRUCTION}\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`, input: [{ role: "user", content }] } : {};
+      const parsed = acpRequest({ _rawBody: body });
+      if (summary) parsed.context.messages = [{ role: "user", content, timestamp: 0 }];
+      else req.headers.set("thread-id", ACP_THREAD);
+      captureAgyAcpIngress({ admission, inboundWire: summary ? "responses" : "anthropic" } as HandleResponsesOptions, req, view, body)
+        .stamp(parsed, summary ? undefined : ACP_THREAD);
+      const result = await run(script(frame => { if (frame.method === stage) live.apiKeys = []; }), { parsed });
+      expect(errorCode(result)).toBe("agy_acp_session_conflict");
+      expect(result.sent.filter(f => f.method === "session/prompt")).toHaveLength(stage === "session/new" ? 0 : 1);
+      expect(result.events.some(e => e.type === "done" || e.type === "text_delta")).toBe(false);
+    }
+  });
+
+  test("preparation stamps exact principal/thread ownership and a live cancellation fence", () => {
+    const config = loopbackConfig();
+    const keys = config.apiKeys!;
+    const req = request({ "x-opencodex-api-key": keys[0]!.key, "thread-id": ACP_THREAD });
+    const admission = resolveResponsesApiAuth(req, config) ?? undefined;
+    const seed = resolveAgyAcpPrincipalSeed(req, config, admission);
+    const abort = new AbortController();
+    const parsed = stampAgyForTest({ admission, agyAcpPrincipalSeed: seed, agyAcpThreadId: ACP_THREAD, abortSignal: abort.signal }, req, config);
+    expect(parsed._agyAcpPrincipalSeed).toBe(seed);
+    expect(parsed._agyAcpThreadId).toBe(ACP_THREAD);
+    const authority = parsed._agyAcpContinuationAuthority;
+    expect(authority).toMatchObject({ seed, thread: ACP_THREAD });
+    expect(authority?.current()).toBe(true);
+    config.apiKeys = [];
+    expect(authority?.current()).toBe(false);
+    config.apiKeys = keys;
+    expect(authority?.current()).toBe(true);
+    abort.abort();
+    expect(authority?.current()).toBe(false);
+  });
+
+  test("an explicit frame thread overrides the handshake while a null veto suppresses every fallback", () => {
+    const config = loopbackConfig();
+    const req = request({ "thread-id": ACP_THREAD, session_id: ACP_THREAD });
+    const admission = { kind: "loopback", source: "loopback" } as const;
+    const renamed = stampAgyForTest({ admission, agyAcpThreadId: "other-thread" }, req, config);
+    expect(renamed._agyAcpThreadId).toBe("other-thread");
+    expect(renamed._agyAcpContinuationAuthority).toMatchObject({ thread: "other-thread" });
+    const vetoed = stampAgyForTest({ admission, agyAcpThreadId: null }, req, config);
+    expect(vetoed._agyAcpThreadId).toBeUndefined();
+    expect(vetoed._agyAcpContinuationAuthority).toBeUndefined();
+  });
+});
+
+function stampAgyForTest(options: Partial<HandleResponsesOptions>, req: Request, config: OcxConfig) {
+  const parsed = {} as OcxParsedRequest;
+  captureAgyAcpIngress(options as HandleResponsesOptions, req, config, {}).stamp(parsed, ACP_THREAD);
+  return parsed;
+}
 
 // The admission path already knew WHICH key matched and threw it away. These
 // tests pin two things at once: the id now survives, and no admission decision
@@ -182,12 +315,17 @@ describe("retained loopback replay principal revalidation", () => {
     const config = loopbackConfig();
     const secret = config.apiKeys![0]!.key;
     const configured = principalFor(config, secret);
+    const req = request({ "x-opencodex-api-key": secret });
+    const seed = resolveAgyAcpPrincipalSeed(req, config, resolveResponsesApiAuth(req, config) ?? undefined);
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(true);
     process.env.OPENCODEX_API_AUTH_TOKEN = secret;
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(false);
     const environment = principalFor(config, secret);
     expect(environment).not.toBe(configured);
     expect(isContextPrincipalCurrent(environment, config)).toBe(true);
     expect(isContextPrincipalCurrent(configured, config)).toBe(false);
     process.env.OPENCODEX_API_AUTH_TOKEN = "replacement-env-secret";
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(true);
     expect(isContextPrincipalCurrent(environment, config)).toBe(false);
     expect(isContextPrincipalCurrent(configured, config)).toBe(true);
     delete process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -198,7 +336,11 @@ describe("retained loopback replay principal revalidation", () => {
     const config = loopbackConfig();
     const second = config.apiKeys![1]!;
     const original = principalFor(config, second.key);
+    const req = request({ "x-opencodex-api-key": second.key });
+    const seed = resolveAgyAcpPrincipalSeed(req, config, resolveResponsesApiAuth(req, config) ?? undefined);
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(true);
     config.apiKeys![0]!.key = second.key;
+    expect(isAgyAcpPrincipalSeedCurrent(seed, config)).toBe(false);
     expect(isContextPrincipalCurrent(original, config)).toBe(false);
     expect(isContextPrincipalCurrent(principalFor(config, second.key), config)).toBe(true);
   });

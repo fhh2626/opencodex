@@ -38,6 +38,12 @@ export interface OcxReasoningReplayScopeRef {
    */
   readonly clientPrincipalId?: string;
   /**
+   * True only when request preparation admitted the caller on the loopback data plane and resolved
+   * no context principal. Never a principal: it selects the shared keyless namespace for state whose
+   * loopback callers already share one trust domain, which today is the sidecar search replay memo.
+   */
+  readonly keylessLoopback?: boolean;
+  /**
    * Conversation namespace for replay state. The request's own thread-id wins so a child agent
    * cannot write its route into the parent's record (#8632); otherwise this is the Codex
    * parent-thread id, and headerless Responses callers use a raw sanitized thread/Cursor/session
@@ -142,6 +148,12 @@ export interface OcxParsedRequest {
   _agyAcpThreadId?: string;
   /** Memory-only trusted credential or verified-loopback ownership seed for native ACP continuations. */
   _agyAcpPrincipalSeed?: string;
+  /**
+   * Request-local fence for the durable ACP continuation above. `seed` and `thread` are the exact
+   * captured identity, and `current()` revalidates live admission plus cancellation before a
+   * durable bind/resume/cursor settlement. It is never a lookup key or client-supplied authority.
+   */
+  _agyAcpContinuationAuthority?: Readonly<{ seed: string; thread: string | undefined; current(): boolean }>;
   /** Ingress saw an ordinary thread-bound Responses turn, not a retry or a background operation. */
   _agyAcpCompactedTurn?: true;
   /** Original Responses HTTP ingress did not label this as a retry or a background operation. */
