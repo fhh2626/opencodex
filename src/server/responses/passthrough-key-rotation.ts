@@ -46,6 +46,7 @@ export async function rotatePassthroughKeyOn429<T>(options: {
   adapterName: string;
   signal?: AbortSignal;
   onResponseReplaced?: (response: Response) => void;
+  triedKeyPoolKeys: Set<string>;
   budgetSpent: () => boolean;
   refetch: () => Promise<T>;
 }): Promise<T | undefined> {
@@ -67,6 +68,8 @@ export async function rotatePassthroughKeyOn429<T>(options: {
     errorBody = peeked.text;
     quotaResetAt = peeked.at;
   }
+  // A short concurrency cooldown can expire while the next key is still in flight.
+  if (route.provider.apiKey) options.triedKeyPoolKeys.add(route.provider.apiKey);
   const rotated = status === 403
     ? rotateProviderTransportOnConcurrentLimit(config, route.providerName, route.provider, 403, errorBody, {
       retryAfter: response.headers.get("retry-after"),
@@ -80,7 +83,7 @@ export async function rotatePassthroughKeyOn429<T>(options: {
       quotaResetAt,
       errorBody,
     });
-  if (!rotated) return;
+  if (!rotated || (rotated.apiKey && options.triedKeyPoolKeys.has(rotated.apiKey))) return;
   try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
   route.provider = rotated;
   bindRouteReasoningReplayScope({ parsed, providerName: route.providerName, provider: rotated, adapterName });

@@ -1256,6 +1256,7 @@ export async function preparePassthroughExchange(
       }
     };
 
+    const triedKeyPoolKeys = new Set<string>();
     // Keep recovery kinds in sync with the generic `recovery:` loop below.
     passthroughRecovery: for (;;) {
       // Credential and request-shape recovery use the same veto even on reset-only sends.
@@ -1634,7 +1635,7 @@ export async function preparePassthroughExchange(
     }
     if (upstreamResponse.status === 429 && request.tierLog?.outcome.firstPartyOpenAiFlexModel
       && await isOpenAiFlexCapacityResponse(upstreamResponse, upstream.signal)) break passthroughRecovery;
-    const keyRotation = await rotatePassthroughKeyOn429({ config, route, parsed, response: upstreamResponse, adapterName: transportState.adapter.name, signal: upstream.signal, onResponseReplaced: next => { upstreamResponse = next; }, budgetSpent: () => sendBudgetExhausted(transientSendAttempts()), refetch: () => rebuildAndRefetch("key-429") }); if (keyRotation) { if ("failed" in keyRotation) return keyRotation.failed; upstreamResponse = keyRotation; continue passthroughRecovery; }
+    const keyRotation = await rotatePassthroughKeyOn429({ config, route, parsed, triedKeyPoolKeys, response: upstreamResponse, adapterName: transportState.adapter.name, signal: upstream.signal, onResponseReplaced: next => { upstreamResponse = next; }, budgetSpent: () => sendBudgetExhausted(transientSendAttempts()), refetch: () => rebuildAndRefetch("key-429") }); if (keyRotation) { if ("failed" in keyRotation) return keyRotation.failed; upstreamResponse = keyRotation; continue passthroughRecovery; }
     const captureAffinityResponse = (
       response: Response,
       captureAuthCtx: CodexAuthContext = admissionState.authCtx,

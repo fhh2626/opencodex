@@ -474,6 +474,51 @@ describe("fitted images on the ACP prompt path", () => {
       const current = promptImages([prompts.at(-1)!]);
       expect(current).toHaveLength(1);
       expect(current[0]!.data.length).toBeLessThanOrEqual(MAX_ACP_IMAGE_ENCODED_BYTES);
+
+      // A fresh adapter must accept the original transcript, not the fitted wire image.
+      const sessionId = rebuild ? "replacement" : "s1";
+      request.context.messages.push({ role: "assistant", timestamp: 3, content: [{ type: "text", text: "hello" }] },
+        { role: "user", timestamp: 4, content: "continue" });
+      const next = await run(script((frame, api) => {
+        if (frame.method !== "session/prompt") return;
+        api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } }, sessionId);
+        api.reply(frame.id, { stopReason: "end_turn" });
+        return true;
+      }, { image: true, resume: true }), { parsed: request, deps: { openSessionStore } });
+      expect(next.sent.find(f => f.method === "session/resume")?.params.sessionId).toBe(sessionId);
+      expect(methods(next).filter(m => m === "session/new" || m === "session/prompt")).toEqual(["session/prompt"]);
+      expect(promptImages(next.sent)).toEqual([]);
+      expect(terminal(next)).toMatchObject([{ type: "done" }]);
+    } finally { await removeTreeWithRetry(home); }
+  });
+
+  test("aborting a bound turn during encoding preserves the session for a retry", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-agy-abort-fit-"));
+    try {
+      const openSessionStore = () => openAgySessionStore(home);
+      const agent = script(undefined, { image: true, resume: true });
+      const request = parsed({ _agyAcpThreadId: crypto.randomUUID() });
+      const opts = { parsed: request, deps: { openSessionStore } };
+      expect(terminal(await run(agent, opts))).toMatchObject([{ type: "done" }]);
+      request.context.messages.push({ role: "assistant", timestamp: 1, content: [{ type: "text", text: "hello" }] },
+        imageRequest(dataUrl(paddedPng(3_200_000, 49))).context.messages[0]!);
+      const abort = new AbortController();
+      const cancelled = await run(agent, { parsed: request, abort, deps: {
+        openSessionStore,
+        fitImages: (input, signal, options) => fitAcpImages(input, signal, { ...options,
+          encode: async () => {
+            abort.abort();
+            return { data: "AAAA", mediaType: "image/jpeg" };
+          },
+        }),
+      } });
+      expect(abort.signal.aborted).toBe(true);
+      expect(cancelled.spawned).toBe(0);
+      expect(cancelled.removed).toBe(true);
+      expect(terminal(cancelled)).toEqual([]);
+      const retry = await run(agent, opts);
+      expect(retry.sent.find(f => f.method === "session/resume")?.params.sessionId).toBe("s1");
+      expect(terminal(retry)).toMatchObject([{ type: "done" }]);
     } finally { await removeTreeWithRetry(home); }
   });
 

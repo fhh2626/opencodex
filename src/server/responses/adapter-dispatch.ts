@@ -929,8 +929,8 @@ export async function prepareAdapterExchange(
         },
       });
     };
-   // Keep recovery kinds in sync with the native Responses `passthroughRecovery:` loop above.
    const triedKeyPoolKeys = new Set<string>();
+   const keyRetrySpent = () => sendBudgetExhausted(transientSendCapFor(transientRetryPolicyFor(route.provider)?.attempts, sendBudgetState.targetSendsUsed));
    recovery: for (;;) {
       await observeResponsesRecoveryResponse(upstreamResponse, upstream.signal);
       await rejectAnthropicPerMessageEffort(parsed, upstreamResponse, upstream.signal);
@@ -1131,12 +1131,12 @@ export async function prepareAdapterExchange(
       // refresh above and never enter here — `hasKeyPoolFailover` rejects oauth/forward modes.
       // Runs after the OAuth replay so a refreshable token is never treated as a dead key.
       while (upstreamResponse.status === 401 && hasKeyPoolFailover(route.provider)) {
+        if (route.provider.apiKey) triedKeyPoolKeys.add(route.provider.apiKey);
         const rotated = rotateProviderTransportOn401(config, route.providerName, route.provider, {
-          now: Date.now(),
-          attemptedKey: route.provider.apiKey,
-          promptCacheKey: parsed.options.promptCacheKey,
+          now: Date.now(), attemptedKey: route.provider.apiKey,
+          promptCacheKey: parsed.options.promptCacheKey, excludedKeys: triedKeyPoolKeys,
         });
-        if (!rotated) break;
+        if (!rotated || (rotated.apiKey && triedKeyPoolKeys.has(rotated.apiKey)) || (rotated._apiKeyAttempt?.requestLocal && keyRetrySpent())) break;
         if (billingRecoveryActive && (options.abortSignal?.aborted || upstream.signal.aborted)) {
           cleanupUpstreamAbort(); upstream.abort(); return clientCancelledResponse();
         }
@@ -1321,6 +1321,7 @@ export async function prepareAdapterExchange(
             ...keyOpts, quotaResetAt: peeked.at, quotaExhausted: peeked.quotaExhausted, errorBody: peeked.text,
           });
         if (!rotated || (rotated.apiKey && triedKeyPoolKeys.has(rotated.apiKey))) break;
+        if ((upstreamResponse.status === 403 || rotated._apiKeyAttempt?.requestLocal) && keyRetrySpent()) break;
         if (billingRecoveryActive && (options.abortSignal?.aborted || upstream.signal.aborted)) {
           cleanupUpstreamAbort(); upstream.abort(); return clientCancelledResponse();
         }

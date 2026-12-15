@@ -688,7 +688,7 @@ export function selectProactiveApiKeyTransport(
 }
 
 const dispatchKeyCursor = new Map<string, string>();
-function allocateDistributedKey(providerName: string, provider: OcxProviderConfig, now: number): OcxProviderConfig {
+function allocateDistributedKey(providerName: string, provider: OcxProviderConfig, now: number, requestLocal = false): OcxProviderConfig {
   const pool = (provider.apiKeyPool ?? []).filter(entry => !entry.disabled).filter((entry, index, all) => all.findIndex(other => other.key === entry.key) === index);
   if (pool.length === 0) throw new ProviderApiKeyPausedError();
   const previous = dispatchKeyCursor.get(providerName);
@@ -699,6 +699,8 @@ function allocateDistributedKey(providerName: string, provider: OcxProviderConfi
     dispatchKeyCursor.set(providerName, entry.id);
     return { ...provider, apiKey: entry.key, _apiKeyAttempt: {
       entryId: entry.id, reference: entry.key, revision: provider.apiKeySelectionRevision, distributed: true,
+      // A later hop may wrap to a scope-refused key after another request moves the cursor.
+      ...(requestLocal ? { requestLocal: true } : {}),
     } };
   }
   const next = pool.length ? Math.min(...pool.map(entry => getKeyCooldownUntil(providerName, entry.id, now) ?? now + 1000)) : now + 1000;
@@ -881,7 +883,7 @@ function rotateKeyAfterFailure(
     if (acceptsFreshProvider && !acceptsFreshProvider(provider)) return null;
     if (!recordDistributedKeyFailure(config, providerName, attemptedSelection, failureStatus, now, retryAfterHeader, quotaResetAt, quotaExhausted, concurrentLimit)) return null;
     if (!(provider.apiKeyPool ?? []).some(entry => !entry.disabled && !isKeyInCooldown(providerName, entry.id, now))) return null;
-    return allocateDistributedKey(providerName, provider, now);
+    return allocateDistributedKey(providerName, provider, now, attemptedSelection.requestLocal);
   }
 
   const failedKey = attemptedSelection?.reference ?? attemptedKey ?? provider.apiKey;
@@ -903,6 +905,9 @@ function rotateKeyAfterFailure(
       ? pool.find(entry => entry.id === attemptedSelection.entryId && entry.key === failedKey)
       : pool.find(entry => entry.key === failedKey);
 
+    // A scope fallback can also land on the saved key (e.g. after a cache-affinity pick).
+    // Record its actual failure but leave the saved selection alone for other requests.
+    if (attemptedSelection?.requestLocal) return { changed: false, value: { failedId: failedEntry?.id } };
     if (freshProvider.apiKey !== failedKey) {
       const activeEntry = pool.find(entry => entry.key === freshProvider.apiKey && !entry.disabled)
         ?? pool.find(entry => entry.key === freshProvider.apiKey);
@@ -932,7 +937,7 @@ function rotateKeyAfterFailure(
   }, attemptedSelection);
   if (outcome.status === "unavailable") return null;
   if (outcome.status === "superseded") {
-    if (attemptedSelection?.cacheAffinity) return null;
+    if (attemptedSelection?.cacheAffinity || attemptedSelection?.requestLocal) return null;
     // Billing authority is bound to the sent selection; a newer manual choice grants no replay.
     if (acceptsFreshProvider) return null;
     // A newer manual selection (including A→B→A) owns subsequent dispatch. Reusing the
@@ -965,6 +970,14 @@ function rotateKeyAfterFailure(
 
   const committed = structuredClone(outcome.provider);
   config.providers[providerName] = committed;
+  if (attemptedSelection?.requestLocal) {
+    const eligible = committed.apiKeyPool?.filter(entry => entry.id && entry.key && !entry.disabled && !isKeyInCooldown(providerName, entry.id, now));
+    const next = eligible?.find(entry => entry.key === committed.apiKey) ?? eligible?.[0];
+    if (!next) return null;
+    return { ...committed, apiKey: next.key, _apiKeyAttempt: {
+      entryId: next.id, reference: next.key, revision: committed.apiKeySelectionRevision, requestLocal: true,
+    } };
+  }
   if (outcome.value.candidateId) {
     console.warn(
       // Log ids only — labels are user-supplied free text and could carry secret material.
@@ -1157,9 +1170,11 @@ function resolveRotatedOrRequestLocalTransport(
   attemptedSelection: ProviderApiKeySelection | undefined,
   options: Pick<RotateProviderTransportOptions, "now" | "attemptedKey" | "promptCacheKey" | "excludedKeys">,
 ): OcxProviderTransport | null {
-  const applied = rotated ? applyRotatedTransport(providerName, routedProvider, rotated, options.promptCacheKey) : null;
+  // A refused selection transaction cannot authorize a retry from the old in-memory pool.
+  if (!rotated) return null;
+  const applied = applyRotatedTransport(providerName, routedProvider, rotated, options.promptCacheKey);
   if (!attemptedSelection?.requestLocal) return applied;
-  if (applied?.apiKey && !options.excludedKeys?.has(applied.apiKey)) return applied;
+  if (applied.apiKey && !options.excludedKeys?.has(applied.apiKey)) return applied;
   return selectNextRequestLocalKeyTransport(config, providerName, routedProvider, {
     ...options,
     attemptedSelection,

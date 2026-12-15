@@ -212,9 +212,9 @@ format (`Model <id> is not available for API key with scope APIKeyScope.<scope>`
 auto-pauses or globally cools it. When `mistral` has multiple keys in `apiKeyPool` (for example a
 Vibe key plus a standard Mistral API key), the proxy tries the remaining eligible enabled keys
 (subject to key cooldowns and the request send limit) for that request only while keeping the saved
-active key unchanged; if no eligible key in the pool can serve the model, the proxy returns HTTP
-`403` explaining that the key scope does not include that model and a standard Mistral API key is
-required.
+active key unchanged. If a temporary key returns `401` or `429` and a retry is allowed, the proxy
+skips keys already tried for this request when choosing the next key. If the last refusal is a
+scope mismatch, the proxy returns HTTP `403` explaining that a standard Mistral API key is required.
 
 On native Chat Completions, for a model with reasoning enabled, a caller's `ultra` is sent as `max`, or as the model's highest
 declared rung below `max` (`high` on Large 4). This applies to every `openai-chat` provider

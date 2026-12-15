@@ -484,6 +484,27 @@ describe("concurrent request limit 403/429 dispatcher wiring", () => {
     }
   });
 
+  test("native Responses stops at the last refusal when the first key's cooldown expires mid-flight", async () => {
+    const config = pooledChatConfig();
+    config.providers["kimi-pool"]!.adapter = "openai-responses";
+    saveConfig(config);
+    const sent: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const auth = authHeader(input, init);
+      sent.push(auth);
+      if (auth === "Bearer sk-key-2") clearKeyCooldowns();
+      const body = sent.length === 2 ? KIMI_CONCURRENT_403.replace("later.", "later. Second refusal.") : KIMI_CONCURRENT_403;
+      return new Response(body, { status: 403, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const response = await handleResponses(new Request("http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "kimi-pool/kimi-k2", input: "hello", stream: false }),
+    }), config, { model: "", provider: "" } as RequestLogContext);
+    expect(sent).toEqual(["Bearer sk-key-1", "Bearer sk-key-2"]);
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("Second refusal.");
+  });
+
   test("native chat and messages bound key walk even when key 1 cooldown expires before key 2 refuses", async () => {
     // 1. chat-native: A returns 403 concurrency cap, cooldown expires before B returns 403 -> stops at [A, B]
     const chatAuth: string[] = [];
