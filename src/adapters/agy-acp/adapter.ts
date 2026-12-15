@@ -44,7 +44,7 @@ import { takeAgyFirstTurn } from "./first-turn";
 import { AGY_IMPORT_ACK, AgyHistoryImportError, agyHistoryChunkPrompt, prepareAgyHistoryImport, takeAgyHistoryImport, type AgyHistoryImport } from "./history-import";
 import { AcpTurnOutput } from "./output-redaction";
 import { debugProviderDiagnostic } from "../../lib/debug";
-import { fitAcpImages } from "./images";
+import { createAcpImageWorkBudget, fitAcpImages } from "./images";
 import { AgyToolCatalogError, CLIENT_TOOL_RESTRICTION, NO_CLIENT_TOOL_INSTRUCTION, stageClientTools } from "./client-tools";
 import { agyAcpPolicyRefusal } from "./policy";
 
@@ -119,6 +119,7 @@ export interface AgyAcpDeps {
   resolveBinary?: () => string | undefined;
   probeVersion?: (binary: string, signal?: AbortSignal) => Promise<AgyVersionProbe>;
   createWorkspace?: () => Promise<TurnWorkspace>;
+  fitImages?: typeof fitAcpImages;
   clientVersion?: string;
   turnTimeoutMs?: number;
   reap?: (child: AgyAcpChild) => Promise<void>;
@@ -204,6 +205,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
   }
   const probeVersion = deps.probeVersion ?? ((binary, signal) =>
     probeAgyVersion(binary, target => runVersion(target, makeWorkspace, spawnChild, cleanup, signal)));
+  const fitImages = deps.fitImages ?? fitAcpImages;
   const turnTimeoutMs = deps.turnTimeoutMs ?? TURN_TIMEOUT_MS;
 
   return {
@@ -424,9 +426,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     // Fit only the selected outbound suffix; the verified archive and SQLite cursor
     // must remain tied to the original request, even on missing-session rebuild.
     let promptInput: OcxParsedRequest;
-    try { promptInput = await fitAcpImages(history?.current ?? input, incoming.abortSignal); } catch {
+    try {
+      promptInput = await fitImages(history?.current ?? input, incoming.abortSignal, { workBudget: createAcpImageWorkBudget() });
+    } catch (error) {
       await cleanup(workspace);
-      if (!incoming.abortSignal?.aborted) emit(invalidRequest("unsupported_input_modality", "The inline images could not be prepared for the ACP prompt."));
+      if (!incoming.abortSignal?.aborted) {
+        emit(invalidRequest("unsupported_input_modality", error instanceof UnsupportedAcpMedia ? error.message : "The inline images could not be prepared for the ACP prompt."));
+      }
       return;
     }
     if (incoming.abortSignal?.aborted || !currentAuthority(parsed)) {

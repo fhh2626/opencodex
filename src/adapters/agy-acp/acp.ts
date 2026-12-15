@@ -28,6 +28,8 @@ export const MAX_ACP_PROMPT_CHARS = MAX_ACP_PROMPT_BYTES;
 export const MAX_ACP_IMAGE_ENCODED_BYTES = 4 * 1024 * 1024;
 /** Hard ceiling on aggregate base64-encoded bytes across all inline ACP image blocks in one prompt. */
 export const MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES = 6 * 1024 * 1024;
+/** Hard ceiling on inline image parts considered for one ACP prompt. */
+export const MAX_ACP_IMAGES = 100;
 /** ACP v1 "Authentication required". */
 export const ACP_AUTH_REQUIRED = -32000;
 /** JSON-RPC "Method not found". */
@@ -291,6 +293,9 @@ export function acpPromptBlocks(parsed: OcxParsedRequest, includeSystem: boolean
       if (part.type === "document") return { type: "text" as const, text: part.text };
       if (part.type !== "image") return part;
       if (message.role === "developer") throw new UnsupportedAcpMedia("Gemini ACP requires inline image attachments in user messages or tool results.");
+      if (images.length >= MAX_ACP_IMAGES) {
+        throw new UnsupportedAcpMedia(`An ACP prompt supports at most ${MAX_ACP_IMAGES} inline images.`);
+      }
       const index = images.push(part.imageUrl) - 1;
       return { type: "text" as const, text: marker + index + marker };
     });

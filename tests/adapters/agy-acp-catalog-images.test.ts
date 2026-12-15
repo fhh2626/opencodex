@@ -3,25 +3,30 @@
  * actionable catalog errors, and inline images fitted to the ACP encoded byte caps (#9452).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAgyAcpAdapter } from "../../src/adapters/agy-acp/adapter";
+import { admitAgyHistoryImport, AGY_IMPORT_ACK } from "../../src/adapters/agy-acp/history-import";
+import type { IncomingMeta } from "../../src/adapters/base";
+import type { AgyAcpChild } from "../../src/adapters/agy-acp/process";
 import { openAgySessionStore } from "../../src/adapters/agy-acp/continuation";
 import { clearAgyVersionCacheForTests } from "../../src/adapters/agy-acp/binary";
 import { createTurnWorkspace } from "../../src/adapters/agy-acp/process";
 import { AgyToolCatalogError, stageClientTools } from "../../src/adapters/agy-acp/client-tools";
 import {
-  acpPromptBlocks, MAX_ACP_IMAGE_ENCODED_BYTES, MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES, UnsupportedAcpMedia,
+  acpPromptBlocks, MAX_ACP_IMAGE_ENCODED_BYTES, MAX_ACP_IMAGES, MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES, UnsupportedAcpMedia,
 } from "../../src/adapters/agy-acp/acp";
 import {
   ACP_IMAGE_BUDGET_NOTE, ACP_IMAGE_TOO_LARGE_NOTE, fitAcpImages,
 } from "../../src/adapters/agy-acp/images";
-import { recordedEmittedPosition } from "../../src/adapters/anthropic-image-codec";
+import { recordedEmittedPosition, TIER_SPECS } from "../../src/adapters/anthropic-image-codec";
 import { resetNormalizeStateForTests } from "../../src/adapters/anthropic-image-normalize";
 import type { OcxParsedRequest, OcxTool } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { errorCode, methods, parsed, run, script, terminal, type Frame } from "../fixtures/agy-acp/harness";
+import { errorCode, FakeChild, methods, parsed, provider as acpProvider, run, script, terminal, type Frame } from "../fixtures/agy-acp/harness";
+import { runWithRequestPeer } from "../../src/lib/request-peer-scope";
 
 beforeEach(() => resetNormalizeStateForTests());
 afterEach(() => {
@@ -277,10 +282,93 @@ describe("inline images fitted to the ACP encoded byte caps", () => {
     expect(await fitAcpImages(developer)).toBe(developer);
   });
 
+  test("ACP image fitting stops after the first encode when the caller aborts", async () => {
+    // One 1x1 PNG with enough metadata to reach the fitter, with no native encode.
+    const image = paddedPng(MAX_ACP_IMAGE_ENCODED_BYTES * 3 / 4);
+    const controller = new AbortController();
+    const reason = new Error("ACP image fitting cancelled");
+    const entered = Promise.withResolvers<void>();
+    const encoded = { data: "AAAA", mediaType: "image/jpeg" };
+    const firstEncode = Promise.withResolvers<typeof encoded>();
+    const qualities: number[] = [];
+    const firstTier = TIER_SPECS[0];
+    const result = fitAcpImages(imageRequest(dataUrl(image)), controller.signal, {
+      encode: async (_input, _tier, quality) => {
+        qualities.push(quality);
+        if (qualities.length !== 1) return encoded;
+        entered.resolve();
+        return firstEncode.promise;
+      },
+      validate: async () => {},
+    });
+
+    await entered.promise;
+    controller.abort(reason);
+    firstEncode.resolve({ ...encoded, data: "A".repeat(firstTier.hardCap + 4) });
+
+    await expect(result).rejects.toBe(reason);
+    expect(qualities).toEqual([firstTier.qualities[0]]);
+  });
+
   test("stops before decoding when the caller aborts", async () => {
     const abort = new AbortController();
     abort.abort();
     await expect(fitAcpImages(imageRequest(dataUrl(paddedPng(3_200_000, 41))), abort.signal)).rejects.toThrow();
+  });
+
+  test("rejects prompts over the 100-image cap before codec work and surfaces the cap message on runTurn", async () => {
+    const overCap = imageRequest(...Array.from({ length: MAX_ACP_IMAGES + 1 }, () => dataUrl(PIXEL.toString("base64"))));
+    let encoded = 0;
+    await expect(fitAcpImages(overCap, undefined, {
+      encode: async () => { encoded++; return { data: "AAAA", mediaType: "image/jpeg" }; },
+      validate: async () => { encoded++; },
+    })).rejects.toThrow(`An ACP prompt supports at most ${MAX_ACP_IMAGES} inline images.`);
+    expect(encoded).toBe(0);
+    expect(() => acpPromptBlocks(overCap, false)).toThrow(UnsupportedAcpMedia);
+
+    const turn = await run(script(undefined, { image: true }), { parsed: overCap });
+    expect(terminal(turn)).toMatchObject([{
+      type: "error",
+      status: 400,
+      code: "unsupported_input_modality",
+      message: `An ACP prompt supports at most ${MAX_ACP_IMAGES} inline images.`,
+    }]);
+  });
+
+  test("rejects fitting once the shared codec work budget is exhausted", async () => {
+    let encoded = 0;
+    const oversized = imageRequest(dataUrl(paddedPng(MAX_ACP_IMAGE_ENCODED_BYTES * 3 / 4, 45)));
+    await expect(fitAcpImages(oversized, undefined, {
+      workBudget: { remaining: 0 },
+      encode: async () => { encoded++; return { data: "AAAA", mediaType: "image/jpeg" }; },
+      validate: async () => { encoded++; },
+    })).rejects.toThrow("The inline images require too much ACP image fitting.");
+    expect(encoded).toBe(0);
+  });
+
+  test("keeps an already-smaller replacement when a later ladder step returns pass", async () => {
+    // Three ~3.5 MiB 1x1 PNGs exceed the 6 MiB aggregate cap while each stays under the 4 MiB
+    // per-image cap. Demoting slot 0 shrinks it to `smaller`, yet slots 1+2 still exceed 6 MiB,
+    // so slot 0 walks all the way to TERMINAL_POS (hardCap = Infinity, 1x1 <= 320px), where
+    // processAt returns "pass". Slot 0 must retain `smaller` instead of reverting to `raw`.
+    const raw = paddedPng(Math.floor(MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES * 0.45), 46);
+    const smaller = "B".repeat(128);
+    const req = imageRequest(dataUrl(raw), dataUrl(raw), dataUrl(raw));
+    let encodeCalls = 0;
+    let validateCalls = 0;
+    const fitted = await fitAcpImages(req, undefined, {
+      encode: async () => {
+        encodeCalls++;
+        return { data: smaller, mediaType: "image/jpeg" };
+      },
+      validate: async () => {
+        validateCalls++;
+      },
+    });
+    expect(encodeCalls).toBeGreaterThan(1);
+    expect(validateCalls).toBeGreaterThan(0);
+    const blocks = acpPromptBlocks(fitted, false).filter(b => b.type === "image");
+    expect(blocks.map(b => b.data)).toEqual([smaller, smaller, raw]);
   });
 });
 
@@ -328,4 +416,119 @@ describe("fitted images on the ACP prompt path", () => {
       } finally { await removeTreeWithRetry(home); }
     });
   }
+
+  test.each([false, true])("fits only the suffix once and preserves original archive bytes (rebuild: %s)", async rebuild => {
+    const home = mkdtempSync(join(tmpdir(), "ocx-agy-rebuild-"));
+    const openSessionStore = () => openAgySessionStore(home);
+    try {
+      const original = PIXEL.toString("base64");
+      const request = imageRequest(dataUrl(original));
+      request._agyAcpThreadId = crypto.randomUUID();
+      request._agyAcpPrincipalSeed = "keyed:" + "a".repeat(64);
+      const initial = await run(script(undefined, { image: true, resume: true }), { parsed: request, deps: { openSessionStore } });
+      expect(terminal(initial)).toMatchObject([{ type: "done" }]);
+      expect(initial.removed).toBe(true);
+      request.context.messages.push({ role: "assistant", timestamp: 1, content: [{ type: "text", text: "hello" }] },
+        imageRequest(dataUrl(paddedPng(3_200_000, 47))).context.messages[0]!);
+      admitAgyHistoryImport(request);
+      const sent: Frame[] = [];
+      const events: Frame[] = [];
+      const fits: number[] = [];
+      const agent = script((frame, api, state) => {
+        if (!rebuild) return;
+        if (frame.method === "session/resume") api.error(frame.id, -32002, "Session not found: s1");
+        else if (frame.method === "session/new") api.reply(frame.id, { sessionId: "replacement", configOptions: state.config });
+        else if (frame.method === "session/prompt") {
+          const archive = frame.params.prompt[0].text.startsWith("OpenCodex is transferring archived conversation data");
+          if (archive) api.notify({ sessionUpdate: "usage_update", used: 35000, size: 1048576 }, "replacement");
+          api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: archive ? AGY_IMPORT_ACK : "hello" } }, "replacement");
+          api.reply(frame.id, { stopReason: "end_turn" });
+        } else return;
+        return true;
+      }, { image: true, resume: true });
+      const adapter = createAgyAcpAdapter(acpProvider, {
+        openSessionStore,
+        resolveBinary: () => process.execPath,
+        probeVersion: async () => ({ ok: true, version: "1.5.3" }),
+        createWorkspace: async () => ({ dir: home, tmp: home, remove: async () => {} }),
+        reap: async () => {},
+        spawn: () => {
+          const child = new FakeChild();
+          agent(child, sent);
+          return child as unknown as AgyAcpChild;
+        },
+        fitImages: (input, signal, options) => {
+          fits.push(input.context.messages.length);
+          expect(options?.workBudget).toBeDefined();
+          return fitAcpImages(input, signal, options);
+        },
+      });
+      await runWithRequestPeer({ local: true }, () => adapter.runTurn!(request,
+        { headers: new Headers(), translatorBudget: undefined as never }, event => events.push(event)));
+      expect(fits).toEqual([1]);
+      expect(events.at(-1)).toMatchObject({ type: "done" });
+      expect(sent.map(f => f.method).filter(m => m?.startsWith("session/"))).toEqual(rebuild
+        ? ["session/resume", "session/new", "session/prompt", "session/prompt"] : ["session/resume", "session/prompt"]);
+      const prompts = sent.filter(f => f.method === "session/prompt");
+      if (rebuild) expect(promptImages([prompts[0]!]).map(i => i.data)).toEqual([original]);
+      const current = promptImages([prompts.at(-1)!]);
+      expect(current).toHaveLength(1);
+      expect(current[0]!.data.length).toBeLessThanOrEqual(MAX_ACP_IMAGE_ENCODED_BYTES);
+    } finally { await removeTreeWithRetry(home); }
+  });
+
+  test.each(["abort", "child exit"])("%s cancels pending post-spawn image preparation", async action => {
+    // Fitting itself precedes spawn. Only a text-only CLI's description can still be pending.
+    const caller = new AbortController();
+    let closeChild = () => {};
+    let preparation: AbortSignal | undefined;
+    const incoming: Partial<IncomingMeta> = {
+      describeAgyPromptImages: (_input: OcxParsedRequest, signal: AbortSignal) => {
+        preparation = signal;
+        return new Promise<OcxParsedRequest>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          setTimeout(action === "abort" ? () => caller.abort() : closeChild, 0);
+        });
+      },
+    };
+    const turn = await run(script((frame, api) => {
+      if (frame.method === "initialize") closeChild = () => api.exit(1);
+    }), { parsed: imageRequest(dataUrl(PIXEL.toString("base64"))), abort: caller, sendAccounting: incoming });
+    expect(preparation?.aborted).toBe(true);
+    expect(methods(turn)).not.toContain("session/new");
+    expect(methods(turn)).not.toContain("session/prompt");
+    expect(turn.removed).toBe(true);
+    if (action === "abort") expect(terminal(turn)).toEqual([]);
+    else expect(errorCode(turn)).toBe("agy_acp_protocol");
+  });
+
+  test.each(["abort", "replace CLI"])("pre-spawn fitting: %s prevents launch and cleans up", async action => {
+    const root = mkdtempSync(join(tmpdir(), "ocx-agy-fit-bin-"));
+    try {
+      const bin = join(root, "agy");
+      const replacement = join(root, "agy-next");
+      writeFileSync(bin, "v1");
+      writeFileSync(replacement, "v2-replacement");
+      const abort = new AbortController();
+      let fitted = false;
+      const turn = await run(script(undefined, { image: true }), {
+        parsed: imageRequest(dataUrl(PIXEL.toString("base64"))), abort,
+        deps: {
+          resolveBinary: () => bin,
+          fitImages: async (request, signal, options) => {
+            const result = await fitAcpImages(request, signal, options);
+            fitted = true;
+            if (action === "abort") abort.abort();
+            else renameSync(replacement, bin);
+            return result;
+          },
+        },
+      });
+      expect(fitted).toBe(true);
+      expect(turn.spawned).toBe(0);
+      expect(turn.removed).toBe(true);
+      if (action === "abort") expect(terminal(turn)).toEqual([]);
+      else expect(terminal(turn)).toMatchObject([{ code: "agy_acp_unavailable", message: expect.stringContaining("changed during startup") }]);
+    } finally { await removeTreeWithRetry(root); }
+  });
 });
