@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, lstatSync, openSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, openSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { assertNotRealHomeUnderTest } from "../../lib/test-home-guard";
 import { hardenSecretPath, windowsSecretAclApplies } from "../../lib/windows-secret-acl";
@@ -21,7 +21,8 @@ function content(message: OcxMessage) {
 
 function transcriptDigest(messages: readonly OcxMessage[]): string {
   return digest(messages.map(message => [message.role,
-    message.role === "toolResult" ? message.toolCallId : null,
+    // Both states need a new digest: an old tool result cannot prove its success or failure.
+    message.role === "toolResult" ? [message.toolCallId, Boolean(message.isError)] : null,
     content(message).filter(part => part.type !== "thinking")]));
 }
 
@@ -164,6 +165,11 @@ function ownerHasExited(lease: string | null): boolean {
 export function openAgySessionStore(home: string) {
   assertNotRealHomeUnderTest(home);
   const path = join(home, "agy-acp-sessions.sqlite");
+  // An empty, lease-specific marker survives SQLite writer contention without blocking healthy preparations.
+  const quarantineMarker = (lease: string) => `${path}.quarantine-${digest(lease)}`;
+  function clearQuarantineMarker(lease: string): void {
+    try { unlinkSync(quarantineMarker(lease)); } catch { /* the guarded SQLite transition is durable */ }
+  }
   try { closeSync(openSync(path, "wx", 0o600)); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
@@ -220,12 +226,22 @@ export function openAgySessionStore(home: string) {
   return {
     close: () => db.close(),
     principalSecret,
+    markQuarantine(lease: string) {
+      closeSync(openSync(quarantineMarker(lease), "wx", 0o600));
+    },
+    clearQuarantineMarker,
     get(key: string) {
       const row = select.get(key);
       // Nothing can have been sent in this phase. Compare the exact lease so a
       // concurrent recovery cannot release another process's reservation.
-      if (row?.phase === "preparing" && row.id && ownerHasExited(row.lease)) {
-        db.run("UPDATE agy_sessions SET phase='ready', lease=NULL WHERE key=? AND phase='preparing' AND lease=?", [key, row.lease]);
+      if (row?.phase === "preparing" && row.id && row.lease && ownerHasExited(row.lease)) {
+        if (lstatSync(quarantineMarker(row.lease), { throwIfNoEntry: false })) {
+          if (db.run("UPDATE agy_sessions SET phase='sending' WHERE key=? AND phase='preparing' AND lease=?", [key, row.lease]).changes === 1) {
+            clearQuarantineMarker(row.lease);
+          }
+        } else {
+          db.run("UPDATE agy_sessions SET phase='ready', lease=NULL WHERE key=? AND phase='preparing' AND lease=?", [key, row.lease]);
+        }
         return select.get(key);
       }
       return row;

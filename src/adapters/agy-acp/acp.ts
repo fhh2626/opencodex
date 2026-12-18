@@ -13,10 +13,11 @@
  * through, and nothing child-authored ever reaches an error message.
  */
 import { renderReplay, MAX_ACP_PROMPT_BYTES, type ReplayBlock, type AcpPromptStats } from "./replay";
-export { type AcpPromptStats, AcpPromptTooLarge, MAX_ACP_PROMPT_BYTES } from "./replay";
+export { type AcpPromptStats, AcpPromptTooLarge, MAX_ACP_PROMPT_BYTES, ACP_TRUNCATION_NOTICE } from "./replay";
 import { parseDataUrl } from "../image";
 import { parseAgyVersion, versionAtLeast } from "./binary";
-import type { AdapterEvent, OcxParsedRequest, OcxToolCall, OcxUsage } from "../../types";
+import { classifyAgyPromptError, type AgyRecoveryPlan } from "./recovery";
+import type { AdapterEvent, OcxParsedRequest, OcxToolCall, OcxToolResultMessage, OcxUsage } from "../../types";
 
 /** Hard ceiling on a single buffered stdout line. */
 export const MAX_ACP_LINE_BYTES = 8 * 1024 * 1024;
@@ -48,10 +49,20 @@ export function initializeFrame(id: JsonRpcId, clientVersion: string): Frame {
 
 export type AcpSystemPromptMode = "session" | "antigravity_meta";
 
-export function agyDisabledTools(version?: string): string[] {
+/** Startup opt-in affects admission only, never ACP permissions or session ownership. */
+export const AGY_ACP_DELEGATION = process.env.OCX_AGY_ACP_DELEGATION === "1";
+
+export const AGY_CLIENT_TOOL_DISABLED_BUILTINS = [
+  "read_file", "write_file", "edit_file", "run_command", "manage_task", "run_workflow",
+  "define_subagent", "invoke_subagent", "manage_subagents", "send_message", "ask_question",
+  "update_steps", "swarm", "list_resources", "read_resource",
+] as const;
+
+export function agyDisabledTools(version?: string, restrictLocalBuiltins = false): string[] {
   const parsed = version === undefined ? undefined : parseAgyVersion(version);
-  return parsed && versionAtLeast(parsed, [1, 4, 2]) && !versionAtLeast(parsed, [1, 4, 6])
+  const disabled = parsed && versionAtLeast(parsed, [1, 4, 2]) && !versionAtLeast(parsed, [1, 4, 6])
     ? ["run_workflow", "schedule"] : ["schedule"];
+  return restrictLocalBuiltins ? [...new Set([...disabled, ...AGY_CLIENT_TOOL_DISABLED_BUILTINS])] : disabled;
 }
 
 export function detectAcpSystemPromptMode(agentCapabilities: unknown): AcpSystemPromptMode | undefined {
@@ -65,8 +76,8 @@ export function detectAcpSystemPromptMode(agentCapabilities: unknown): AcpSystem
 }
 
 export function sessionNewFrame(id: JsonRpcId, cwd: string, systemPrompt?: string, mcpServers: readonly object[] = [],
-  systemPromptMode: AcpSystemPromptMode = "session", version?: string): Frame {
-  const antigravity: Frame = { disabledTools: agyDisabledTools(version) };
+  systemPromptMode: AcpSystemPromptMode = "session", version?: string, restrictLocalBuiltins = false): Frame {
+  const antigravity: Frame = { disabledTools: agyDisabledTools(version, restrictLocalBuiltins || mcpServers.length > 0) };
   const params: Frame = { cwd, mcpServers, _meta: { antigravity } };
   if (systemPrompt) {
     if (systemPromptMode === "antigravity_meta") antigravity.systemPrompt = { append: systemPrompt };
@@ -76,8 +87,9 @@ export function sessionNewFrame(id: JsonRpcId, cwd: string, systemPrompt?: strin
 }
 
 export function sessionResumeFrame(id: JsonRpcId, sessionId: string, cwd: string, mcpServers: readonly object[] = [], version?: string,
-  method: "session/resume" | "session/load" = "session/resume"): Frame {
-  return { jsonrpc: "2.0", id, method, params: { sessionId, cwd, mcpServers, _meta: { antigravity: { disabledTools: agyDisabledTools(version) } } } };
+  method: "session/resume" | "session/load" = "session/resume", restrictLocalBuiltins = false): Frame {
+  const disabledTools = agyDisabledTools(version, restrictLocalBuiltins || mcpServers.length > 0);
+  return { jsonrpc: "2.0", id, method, params: { sessionId, cwd, mcpServers, _meta: { antigravity: { disabledTools } } } };
 }
 
 export function setConfigOptionFrame(id: JsonRpcId, sessionId: string, configId: string, value: string): Frame {
@@ -106,7 +118,7 @@ export function methodNotFoundFrame(id: JsonRpcId): Frame {
   return { jsonrpc: "2.0", id, error: { code: ACP_METHOD_NOT_FOUND, message: "Method not found" } };
 }
 
-export type AcpReplyError = { code?: unknown; message?: string; signInRequired?: boolean };
+export type AcpReplyError = { code?: unknown; message?: string; signInRequired?: boolean; recovery?: AgyRecoveryPlan };
 
 /** Match only the CLI's targeted diagnostics; never surface child-authored error text. */
 export function sessionReadFailure(error: AcpReplyError, id: string): "missing" | "try-load" | undefined {
@@ -134,6 +146,8 @@ export function classifyFrame(frame: unknown): ClassifiedFrame {
   if (isId(f.id) && ("result" in f || "error" in f)) {
     const raw = f.error && typeof f.error === "object" ? f.error as { code?: unknown; message?: unknown } : undefined;
     const error: AcpReplyError | undefined = raw ? { code: raw.code } : undefined;
+    const recovery = raw && classifyAgyPromptError(raw);
+    if (error && recovery) error.recovery = recovery;
     if (raw && error && typeof raw.message === "string") {
       if (raw.code === -32603 && raw.message.startsWith("No browser is available here")) error.signInRequired = true;
       // Only these bounded, targeted diagnostics can be examined by the restore path.
@@ -230,7 +244,7 @@ export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean,
     const anchor = index === priorUser || index === priorReply || (message.role === "user" && index > latestRequest);
     if (index === latestUser) latestUserBlock = blocks.length;
     if (message.role === "toolResult") {
-      const body = typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
+      const body = toolResultText(message.content);
       const status = message.isError ? " error" : "";
       blocks.push({ text: fence("Tool", `[result${status} id=${message.toolCallId}]\n${body}`), required,
         group: callGroups.get(message.toolCallId), toolResult: true });
@@ -254,6 +268,18 @@ export function buildAcpPrompt(parsed: OcxParsedRequest, includeSystem: boolean,
 
 export type AcpImageBlock = { type: "image"; data: string; mimeType: string };
 export type AcpPromptBlock = { type: "text"; text: string } | AcpImageBlock;
+function toolResultText(content: OcxToolResultMessage["content"] | undefined): string {
+  if (!content || typeof content === "string") return content ?? "";
+  return content.map(part => {
+    switch (part.type) {
+      case "text": case "document": case "audio": return part.text;
+      case "image": return "[image]";
+      case "video": return "[video]";
+      default: return "";
+    }
+  }).join("\n");
+}
+
 export class UnsupportedAcpMedia extends Error {}
 
 const SAFE_ACP_IMAGE_MIME = /^image\/[a-z0-9.+-]+$/i;

@@ -20,7 +20,10 @@ import type { IncomingMeta, ProviderAdapter } from "../base";
 import { agyAcpNetworkEnv, agyAcpProbeEnv, InvalidProviderEgressError } from "./env";
 import { createHarnessFailureScanner } from "./stderr";
 import { AcpInvalidArgumentGate } from "./error-envelope";
-import { AGY_ACP_QUOTA_EXHAUSTED_CODE, AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, AcpQuotaBannerGate } from "./quota-banner";
+import { AGY_ACP_QUOTA_EXHAUSTED_CODE, AcpQuotaBannerGate } from "./quota-banner";
+import { failure, quotaExhausted } from "./failures";
+import { clientTranscriptTokens, floorTranscriptUsage } from "./transcript-usage";
+import { AGY_IDLE_RESUME_CLARIFICATION } from "./idle-resume";
 import { getConfigDir } from "../../config/paths";
 import { SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import {
@@ -58,26 +61,6 @@ const KILL_GRACE_MS = 2_000;
 const REAP_TIMEOUT_MS = 5_000;
 
 type ErrorEvent = Extract<AdapterEvent, { type: "error" }>;
-
-const LOGIN_MESSAGE = "Antigravity CLI is not signed in. Run `agy acp --login` (or `agy`) and sign in.";
-const FAILURE_MESSAGES: Record<Exclude<AcpFailureCode, "agy_login_required">, string> = {
-  agy_acp_harness_failed: "The Antigravity CLI lost its agent process during the turn.",
-  agy_acp_turn_limit: "The Antigravity CLI stopped at its turn request limit before finishing the answer.",
-  agy_acp_cancelled: "The Antigravity CLI cancelled the turn (for example after a refused permission request).",
-  agy_acp_protocol: "The Antigravity CLI ended the turn without a valid ACP answer.",
-  agy_acp_model_unproven: "The Antigravity CLI did not confirm the selected model, so the turn was not sent.",
-  agy_acp_model_switched: "The Antigravity CLI switched away from the selected model during the turn; the turn was cancelled.",
-  agy_acp_unsupported_selection: "The Antigravity CLI did not advertise a single model selector, so a supported model cannot be selected.",
-  agy_acp_unavailable: "The Antigravity CLI could not be started.",
-};
-
-function failure(code: AcpFailureCode, detail?: string): ErrorEvent {
-  debugProviderDiagnostic("agy-acp", "failure", { code });
-  if (code === "agy_login_required") return { type: "error", status: 401, errorType: "authentication_error", code, message: LOGIN_MESSAGE };
-  const status = code === "agy_acp_unavailable" ? 503 : 502;
-  const message = detail ? `${FAILURE_MESSAGES[code]} (${detail})` : FAILURE_MESSAGES[code];
-  return { type: "error", status, errorType: status === 503 ? "api_error" : "upstream_error", code, message };
-}
 
 function emitVersionFailure(version: Exclude<AgyVersionProbe, { ok: true }>, emit: (event: AdapterEvent) => void): void {
   emit(failure("agy_acp_unavailable", version.reason === "too_old"
@@ -220,7 +203,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       yield failure("agy_acp_protocol", "runTurn only");
     },
 
-    async runTurn(parsed: OcxParsedRequest, incoming: IncomingMeta, emit: (event: AdapterEvent) => void) {
+    async runTurn(parsed: OcxParsedRequest, incoming: IncomingMeta, emitToClient: (event: AdapterEvent) => void) {
+      const emit = floorTranscriptUsage(emitToClient, () => clientTranscriptTokens(parsed, provider));
       // First, before any probe or spawn: the use policy (defense in depth behind the pipeline preflight).
       const refusal = agyAcpPolicyRefusal({
         headers: incoming.headers, body: parsed._rawBody, comboAttempt: incoming.comboAttempt,
@@ -357,10 +341,19 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
           return;
         }
         const lease = newSessionLease();
+        const turn = { version: version.version, executable, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history, historyAdmitted, canQuarantine: true, quarantinePending: false };
         try {
-          await driveTurn({ version: version.version, executable, tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key: key ?? "", lease, firstTurn, summary, history, historyAdmitted });
+          await driveTurn(turn);
         } finally {
-          try { if (!summary && key) store.releasePreparation(key, lease); } finally { store.close(); }
+          turn.canQuarantine = false;
+          try {
+            if (turn.quarantinePending) {
+              // Retry only the same guarded transition. Never reopen a corrupted binding.
+              try {
+                if (store.beginPrompt(turn.key, lease)) store.clearQuarantineMarker(lease);
+              } catch { /* keep the marker for recovery after restart */ }
+            } else if (!summary && key) store.releasePreparation(key, lease);
+          } finally { store.close(); }
         }
       } catch (error) {
         if (!(error instanceof AgyAcpCleanupError)) throw error;
@@ -372,7 +365,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
   async function driveTurn(turn: {
     version: string; tools: Awaited<ReturnType<typeof stageClientTools>>; executable: AgyExecutable; workspace: TurnWorkspace; parsed: OcxParsedRequest; incoming: IncomingMeta;
     emit: (event: AdapterEvent) => void; requested: string; thoughtWanted: readonly string[] | undefined;
-    store: ReturnType<typeof openAgySessionStore>; key: string; lease: string; firstTurn: boolean; summary?: string; history?: AgyHistoryImport;
+    store: ReturnType<typeof openAgySessionStore>; key: string; lease: string; canQuarantine: boolean; quarantinePending: boolean; firstTurn: boolean; summary?: string; history?: AgyHistoryImport;
     historyAdmitted?: () => boolean;
   }): Promise<void> {
     const { tools, workspace, parsed, incoming, emit, requested, thoughtWanted, store, key, lease, firstTurn, summary, historyAdmitted } = turn;
@@ -500,6 +493,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     let modelSetterPending = false;
     let prompting = false;
     let sendOrdinal = 0;
+    let corruptedDuringCleanup = false;
     let historyIndex = 0;
     let historyInFlight = false;
     let historyAnswer = "";
@@ -564,7 +558,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       void reaped.finally(() => {
         if (!aborted && !incoming.abortSignal?.aborted && terminal && currentAuthority(parsed)) {
           invalidEnvelope.flush();
-          quotaBanner.flush();
+          if (terminal.type !== "error" || terminal.code !== AGY_ACP_QUOTA_EXHAUSTED_CODE) quotaBanner.flush();
           output.flush();
         }
       }).then(() => {
@@ -586,7 +580,10 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
             result = terminal = failure("agy_acp_protocol", "required client tool was not called");
             acknowledgedFailure = true;
           }
-          if (summary && result.type === "done") {
+          if (corruptedDuringCleanup) {
+            // Keep the dispatched lease uncertain and withhold any pending tool handoff.
+            result = { ...failure("agy_acp_harness_failed"), retryable: false };
+          } else if (summary && result.type === "done") {
             const text = answer.trim();
             if (!text || Buffer.byteLength(text) > MAX_SUMMARY_TEXT_BYTES || result.stopReason === "max_tokens") {
               result = failure("agy_acp_protocol", "the CLI did not return a complete text summary");
@@ -697,7 +694,8 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
 
     function currentPrompt(): AcpPromptBlock[] {
       const prompt = acpPromptBlocks(promptInput, !!resumeId || !systemPromptMode,
-        tools.instruction, !!resumeId || !!summary || rotation || !!history,
+        resumeId ? `${AGY_IDLE_RESUME_CLARIFICATION}\n${tools.instruction}` : tools.instruction,
+        !!resumeId || !!summary || rotation || !!history,
         summary || rotation ? MAX_SUMMARY_PROMPT_BYTES : undefined,
         stats => debugProviderDiagnostic("agy-acp", "prompt-budget", { ...stats }));
       if (!allowsImage && prompt.some(block => block.type === "image")) throw new UnsupportedAcpMedia("This ACP session did not advertise image input.");
@@ -776,12 +774,14 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       }
       // The system prompt can survive session/resume; keep changing catalogs in session/prompt.
       const system = [acpSystemText(parsed), CLIENT_TOOL_RESTRICTION].filter(Boolean).join("\n\n");
-      request("session/new", id => sessionNewFrame(id, workspace.dir, systemPromptMode ? system : undefined, tools.servers, systemPromptMode, turn.version));
+      request("session/new", id => sessionNewFrame(id, workspace.dir, systemPromptMode ? system : undefined, tools.servers, systemPromptMode, turn.version, true));
     }
 
+    let restoreAttempted = false;
     function readSession(method: SessionRead): void {
+      restoreAttempted = true;
       resumeConfig = undefined;
-      request(method, id => sessionResumeFrame(id, resumeId!, workspace.dir, tools.servers, turn.version, method));
+      request(method, id => sessionResumeFrame(id, resumeId!, workspace.dir, tools.servers, turn.version, method, true));
     }
 
     function rebuildMissingSession(): boolean {
@@ -841,9 +841,37 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       return history && usage && importedUsage && allImportUsageReported ? addAcpMeasuredUsage(importedUsage, usage) : usage;
     }
 
+    function quarantine(): void {
+      // Keep the lease blocked across restarts even on corruption before dispatch.
+      // A dispatched prompt already holds a non-releasable sending lease.
+      // A later stderr line can reveal corruption after finish() but before lease cleanup.
+      if (!turn.canQuarantine || summary || rotationFrom || sendOrdinal || (!restoreAttempted && !sessionId)) return;
+      turn.canQuarantine = false;
+      turn.quarantinePending = true;
+      // A crash during SQLite's busy wait must not leave a releasable preparation.
+      try { store.markQuarantine(lease); } catch { /* still attempt the durable transition */ }
+      try {
+        if (store.beginPrompt(key, lease)) {
+          turn.quarantinePending = false;
+          store.clearQuarantineMarker(lease);
+        }
+      } catch { /* retry during cleanup */ }
+      if (turn.quarantinePending) {
+        finish(sessionFailure("agy_acp_session_store", "Could not quarantine the ACP session."));
+      }
+    }
+
     function onReply(kind: Pending, result: unknown, error: AcpReplyError | undefined): void {
       if (error) {
         if (error.code === ACP_AUTH_REQUIRED || error.signInRequired) return fail("agy_login_required");
+        if (error.recovery?.retireSession) {
+          quarantine();
+          return finish({ ...failure("agy_acp_protocol", "corrupted thinking signature"), retryable: false });
+        }
+        if (error.recovery?.kind === "quota_exhausted") return finish(quotaExhausted(error.recovery.resetAt));
+        if (error.recovery?.kind === "transient_transport_drop") {
+          return finish({ ...failure("agy_acp_protocol", "transient transport drop"), retryable: false });
+        }
         if (kind === "session/resume" || kind === "session/load") {
           const why = resumeId ? sessionReadFailure(error, resumeId) : undefined;
           if (kind === "session/resume" && canLoad && why) return readSession("session/load");
@@ -971,11 +999,7 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
       }
       if (!terminal.stopReason) {
         if (invalidEnvelope.finish()) return finish(invalidRequest("agy_acp_upstream_invalid_argument", "Antigravity CLI (ACP) reported an invalid upstream request."), false, undefined, true);
-        if (quotaBanner.finishAsQuotaExhausted()) {
-          debugProviderDiagnostic("agy-acp", "failure", { code: AGY_ACP_QUOTA_EXHAUSTED_CODE });
-          return finish({ type: "error", status: 429, errorType: "rate_limit_error",
-            code: AGY_ACP_QUOTA_EXHAUSTED_CODE, message: AGY_ACP_QUOTA_EXHAUSTED_MESSAGE, retryable: false }, false, undefined, true);
-        }
+        if (quotaBanner.finishAsQuotaExhausted()) return finish(quotaExhausted(), false, undefined, true);
       }
       finish({ type: "done", ...(finalUsage ? { usage: finalUsage } : {}), ...(terminal.stopReason ? { stopReason: terminal.stopReason } : {}) });
     }
@@ -1164,7 +1188,13 @@ export function createAgyAcpAdapter(provider: OcxProviderConfig, deps: AgyAcpDep
     if (!stdin || !stdout || !stderr) return finished; // Bun can report spawn errors asynchronously.
     stdin.on("error", () => {});
     // Recognize fixed harness failures, but do not retain or forward stderr.
-    stderr.on("data", createHarnessFailureScanner(() => fail("agy_acp_harness_failed")));
+    stderr.on("data", createHarnessFailureScanner(action => {
+      if (action === "fail_and_retire") {
+        if (settled && sendOrdinal > 0) corruptedDuringCleanup = true;
+        else quarantine();
+      }
+      finish({ ...failure("agy_acp_harness_failed"), retryable: false });
+    }));
     stdout.setEncoding("utf8");
     stdout.on("data", (chunk: string) => {
       if (settled) return;

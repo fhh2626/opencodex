@@ -1,6 +1,8 @@
-import { isCodexDaybreakAlias, prepareCodexDaybreakWire } from "./codex-daybreak-wire";
+import { CodexDaybreakGrantError } from "../../codex/daybreak-model-choice";
+import { applyJevQuotaPacing } from "./jev-quota-pacing-apply";
+import { blueAccountSelection, prepareCodexDaybreakWire, prepareDaybreakSelection } from "./codex-daybreak-wire";
 import { reconcileMainCodexAccountRuntimeState } from "../../codex/account-lifecycle";
-import { selectResponseReplayOwner } from "./replay-owner";
+import { selectLocalResumeOwner, selectResponseReplayOwner } from "./replay-owner";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
 import { attributePhysicalAttempt } from "../request-log-failure-attribution";
 import { failLinkTurnExpansion, markLinkTurnMissing, observeLinkTurnExpansion } from "../link-turn";
@@ -15,11 +17,7 @@ import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-nat
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation, routeEvidence } from "./request-prepare-direct-lane";
 import { capturePolicyRequestRoute, assertPolicyNormalizedRoute, recordPolicyPreparedDestination, policyCandidateRefusalResponse, markPolicyCandidateRefusal, MandatoryToolChoiceUnavailableError, mandatoryToolChoiceUnavailableResponse } from "./policy-request-scope";
-import {
-  agentTaskRecoveryConfig,
-  restoreCachedEncryptedAgentTasks,
-  recoverEncryptedAgentTaskWithResult,
-} from "./agent-task-recovery";
+import { agentTaskRecoveryConfig, restoreCachedEncryptedAgentTasks, recoverEncryptedAgentTaskWithResult } from "./agent-task-recovery";
 import { admitParsedJsonRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes, takeParsedRequestBody } from "../request-decompress";
 import {
   clientCancelledResponse,
@@ -194,7 +192,8 @@ import {
 import { acquireUpstreamHostAdmission } from "../../codex/upstream-host-health";
 import { applyCompactionRoutingOverride, compactionRoutingKeepsProviderIdentity } from "./compaction-routing";
 import { applyMainHardLockFallbackOverride } from "./main-hard-lock-routing";
-import { captureSessionProvenance, recordSessionSelection } from "./hard-lock-session-provenance";
+import { rememberSessionInspectorIngress } from "../../session-inspector/request-log-hook";
+import { captureSessionProvenance, recordSessionSelection, requestTurnMetadata } from "./hard-lock-session-provenance";
 import { hardLockSideRerouteForResponses } from "./hard-lock-side-reroute";
 import { FallbackRefusedError, guardFallbackHop } from "../../routing/fallback-policy";
 import { codexAuthContextLogLabel } from "../../codex/account-label";
@@ -252,12 +251,14 @@ export async function prepareResponsesRequest(
     contextPrincipalIdOf(options.admission),
   );
   // After the diagnostic above: a body prompt_cache_key stands in for a missing session header (#9137).
-  if (inboundWire === "responses" && options.promptCacheKeyIsSharedCohort !== true) {
-    promotePromptCacheKeySession(req.headers, body, options.admission);
-  }
+  const promotedSessionId = inboundWire === "responses" && options.promptCacheKeyIsSharedCohort !== true
+    ? promotePromptCacheKeySession(req.headers, body, options.admission) : undefined;
   // Hard-lock side reroutes need the caller's own selection before any step rewrites it.
   const hardLockProvenance = !concreteSelection && !options.internalDecisionCall && inboundWire === "responses"
     ? captureSessionProvenance(req, config, options, body) : undefined;
+  rememberSessionInspectorIngress(logCtx, req.headers,
+    () => hardLockProvenance?.metadata ?? requestTurnMetadata(body, req.headers, options.inboundTransport),
+    promotedSessionId);
   recordSessionSelection(hardLockProvenance, config, (body as { model?: unknown } | null)?.model);
   if (!concreteSelection && !options.compactionRoutingOverride && inboundWire === "responses") {
     options.compactionRoutingOverride = applyCompactionRoutingOverride(body, req.headers, config, {
@@ -1783,6 +1784,13 @@ export async function prepareResponsesRequest(
     admissionState.pendingHostAdmissionLease = admission.lease;
   }
 
+  const { aliasBlue, nativeBlue, restored } = prepareDaybreakSelection(req, route, config, logCtx, parsed._rawBody,
+    inboundWire === "responses" && options.admission?.kind === "loopback" && !credentialDomainWasRewritten
+    && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride ? originalSelector : undefined);
+  if (restored) {
+    parsed._rawBody = { ...parsed._rawBody as object, access_programs: restored };
+    rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
+  }
   let substituteMainCredential = false;
   let callerAuthHeaders: Headers;
   {
@@ -1798,6 +1806,8 @@ export async function prepareResponsesRequest(
       credentialDomainWasRewritten,
       conversationCarriesUploadedFiles(parsed._rawBody),
       parsed.options.serviceTier,
+      nativeBlue || aliasBlue
+        ? blueAccountSelection(nativeBlue ? route.modelId : route.provider.codexDaybreakModel, nativeBlue, logCtx) : undefined,
     );
     if (!finalAuth.ok) return finalAuth.response;
     admissionState.authCtx = finalAuth.authCtx;
@@ -1815,9 +1825,9 @@ export async function prepareResponsesRequest(
     if (mapped) return mapped;
     throw error;
   }
-  if (isCanonicalOpenAiForwardProvider(route.provider) && isCodexDaybreakAlias(route.modelId)) {
+  if (nativeBlue || aliasBlue) {
     try {
-      await prepareCodexDaybreakWire(parsed, route.provider, selectedForwardHeaders, logCtx, admissionState.authCtx, substituteMainCredential);
+      await prepareCodexDaybreakWire(parsed, route.provider, selectedForwardHeaders, logCtx, admissionState.authCtx, substituteMainCredential, nativeBlue ? route.modelId : undefined);
       daybreakDestination = { providerName: route.providerName, modelId: parsed.modelId };
       if (!routeAllowedByScope(admissionScope, daybreakDestination)) {
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
@@ -1830,11 +1840,14 @@ export async function prepareResponsesRequest(
       }
     } catch (error) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
+      if (error instanceof CodexDaybreakGrantError) logCtx.daybreakProgramReason = "no_eligible_account";
       const refusal = mapCodexAuthContextErrorToResponse(error, { now: Date.now() });
       if (refusal) return refusal;
       throw error;
     }
   }
+  // Account-bound aliases must have their concrete model before Auto looks up a rate.
+  applyJevQuotaPacing(parsed, route, admissionState.authCtx, Date.now(), config, selectedForwardHeaders, options.codexAuthPolicy);
   const wireDestination = { providerName: route.providerName, modelId: parsed._wireModelOverride ?? parsed.modelId };
   try {
     assertModelNotDenied(config.deniedModels, clientFacingModelText(inboundSelector), wireDestination);
@@ -1941,6 +1954,7 @@ export async function prepareResponsesRequest(
   }
 
   admitAgyAcpIngress(parsed, route, subagentFallbackSelected, !!memoryModelPhase);
+  selectLocalResumeOwner(parsed, route.provider.adapter, options, replayPrincipal, inboundOwnThreadId, config, originalBody);
   commitSkillsSnapshot?.();
   return {
     inboundWire,

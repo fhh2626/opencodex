@@ -5,6 +5,7 @@ import { NativeSteeringChannel, NativeSteeringError } from "../responses/native-
 import { createNativeSteeringLogObserver } from "../responses/native-steering-log";
 import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-error";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
+import { type ExternalResponsesTurn, openExternalResponsesTurn } from "../hub-upstream-account";
 import type { Server, ServerWebSocket } from "bun";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
@@ -27,12 +28,14 @@ import {
   buildWarmupCompletionFrames,
   buildWsErrorFrame,
   buildWsTurnForwardHeaders,
+  acpResumeConnectionForFrame,
   agyAcpThreadIdForFrame,
   selectForwardHeaders,
   sendJsonFrame,
   buildResponsesWsData,
   sendResponseToWebSocket,
   sendTextFrame,
+  WsSendDroppedError,
   type WsData,
 } from "../ws-bridge";
 import {
@@ -105,6 +108,17 @@ import { runWithRequestPeer } from "../../lib/request-peer-scope";
 /** The socket recorded a local peer at its upgrade; any other socket has no local snapshot. */
 const LOCAL_PEER = Object.freeze({ local: true });
 import { admitHttpWorkflowTurn, workflowDecisionRefusalResponse } from "../workflow-refusal";
+
+export function sendMappedTurnError(
+  ws: ServerWebSocket<WsData>, isCurrent: () => boolean, settlement: ExternalResponsesTurn | undefined,
+  status: number, error: Record<string, unknown>, headers?: Headers,
+): void {
+  // Reading a mapped error body may have yielded to a newer turn.
+  if (!isCurrent()) return;
+  sendTextFrame(ws, JSON.stringify(buildWsErrorFrame(status, error, headers)), () => {
+    settlement?.commit(new Response(null, { status }));
+  });
+}
 
 /**
  * The WebSocket half of the Bun.serve options, split out of serve-options.ts to keep that file
@@ -267,6 +281,15 @@ export function createWebsocketHandler(
           }
         }
         if (frame.type === "response.processed") return; // ack — no-op
+        if (frame.type === "response.cancel") {
+          if (ws.data.cancel) {
+            ws.data.turnId = (ws.data.turnId ?? 0) + 1;
+            ws.data.cancel();
+            ws.data.cancel = undefined;
+            ws.data.nativeControl = undefined;
+          }
+          return;
+        }
         if (frame.type !== "response.create") return;
         markActivity("ws response.create");
 
@@ -298,6 +321,7 @@ export function createWebsocketHandler(
         // leave stale invalidation ownership behind.
         updateCodexWebSocketAuthContext(ws, undefined);
 
+        const acpResumeConnection = acpResumeConnectionForFrame(ws.data, frame, ws.data.headers ?? new Headers());
         const agyAcpThreadId = ws.data.link ? null : agyAcpThreadIdForFrame(frame, ws.data.headers ?? new Headers());
         if (frame.generate === false) {
           for (const payload of buildWarmupCompletionFrames(frame)) {
@@ -372,6 +396,7 @@ export function createWebsocketHandler(
             ...(linkSocket ? {} : { body: JSON.stringify(turnBody) }),
           });
           if (linkSocket) attachParsedRequestBody(req, turnBody);
+          let settlement: ExternalResponsesTurn | undefined;
           try {
             // A socket can be the first ingress for a root. Admit every inference frame,
             // then keep its workflow lease with the turn until terminal output or cancellation.
@@ -395,7 +420,12 @@ export function createWebsocketHandler(
             const retainedAgyAcpSeed = ws.data.agyAcpPrincipalSeed;
             // A revoked keyed connection must not fall back to the home-local namespace.
             const agyAcpPrincipalSeed = isAgyAcpPrincipalSeedCurrent(retainedAgyAcpSeed, config) ? retainedAgyAcpSeed : null;
-            const response = await handleResponses(req, config, logCtx, {
+            if ((retainedPrincipal?.clientPrincipalId && !replayPrincipal?.clientPrincipalId) || (retainedScope && !replayScope)) {
+              ws.data.acpResumeConnection?.lifetime.abort();
+            }
+            // #9414: settle only a current turn, when the bridge writes its first frame to the socket.
+            settlement = openExternalResponsesTurn(wsAdmission, isCurrent);
+            const response = await settlement.run(() => handleResponses(req, config, logCtx, {
               advisorAdmissionPolicy,
               ...(wsAdmission ? { admission: wsAdmission } : {}),
               // Keep an empty holder after revocation: a different forwarded bearer
@@ -403,6 +433,7 @@ export function createWebsocketHandler(
               ...(replayPrincipal ? { replayPrincipal } : {}),
               ...(!replayPrincipal && ws.data.shadowFollowLocalScope ? { shadowFollowLocalScope: ws.data.shadowFollowLocalScope } : {}),
               ...(replayScope ? { replayScope } : {}),
+              acpResumeConnection,
               agyAcpPrincipalSeed,
               agyAcpThreadId,
               agyAcpDisallowFirstTurn: ws.data.agyAcpDisallowFirstTurn,
@@ -419,7 +450,7 @@ export function createWebsocketHandler(
               setTerminalOutcomeRecorder: recorder => {
                 terminalRecorder = recorder;
               },
-            });
+            }));
             // This ingress finalizes directly, without the HTTP deferred logger.
             // Preserve recorder provenance before framing a synthetic 429 as a WS error.
             if (isReplayRefusalResponse(response)) {
@@ -433,6 +464,7 @@ export function createWebsocketHandler(
               : (payload: string) => inspectResponseLogSsePayload(logCtx, payload);
             const providerExecuted = responseToolOwnership(response);
             await sendResponseToWebSocket(ws, response, isCurrent, {
+              onFirstSendAccepted: settlement.commit,
               // A native-control body is the upstream itself, with no relay tail behind it.
               untilEof: nativeControl?.relayActive === true, rawUpstream: nativeControl?.relayActive === true,
               onSsePayload: payload => {
@@ -453,6 +485,8 @@ export function createWebsocketHandler(
             }
           } catch (err) {
             if (!isCurrent()) return;
+            const sendError = (status: number, error: Record<string, unknown>, headers?: Headers) =>
+              sendMappedTurnError(ws, isCurrent, settlement, status, error, headers);
             try {
               if (err instanceof CodexAccountCooldownError) {
                 if (err instanceof CodexMainAccountHardLockError) logCtx.errorCode = "usage_limit_reached";
@@ -466,13 +500,13 @@ export function createWebsocketHandler(
                   // Same terminal usage-limit body and Retry-After as HTTP (#7046).
                   const refusal = cooldownErrorResponse(err, Date.now(), accountSelector);
                   const body = await refusal.json() as { error: Record<string, unknown> };
-                  sendJsonFrame(ws, buildWsErrorFrame(429, body.error, refusal.headers));
+                  sendError(429, body.error, refusal.headers);
                   return;
                 }
-                sendJsonFrame(ws, buildWsErrorFrame(429, {
+                sendError(429, {
                   type: "rate_limit_error",
                   message: cooldownErrorMessage(err, accountSelector),
-                }));
+                });
                 return;
               }
               // A local archive refusal happens before any send. Carry the same sanitized 503
@@ -481,14 +515,15 @@ export function createWebsocketHandler(
               if (archiveError) {
                 finalizeLog(archiveError.status);
                 const body = await archiveError.json() as { error: Record<string, unknown> };
-                sendJsonFrame(ws, buildWsErrorFrame(archiveError.status, body.error));
+                sendError(archiveError.status, body.error);
                 return;
               }
               finalizeLog(502);
-              sendJsonFrame(ws, buildWsErrorFrame(502, {
+              if (err instanceof WsSendDroppedError) return;
+              sendError(502, {
                 type: "proxy_error",
                 message: err instanceof Error ? err.message : String(err),
-              }));
+              });
             } catch {
               /* socket already gone or send dropped */
             }
@@ -520,6 +555,7 @@ export function createWebsocketHandler(
         // Close the connection scope before cancelling the turn so a late completion
         // write is refused; then drop every entry this socket still owns.
         releaseConnectionReplayScope(ws.data.replayScope);
+        ws.data.acpResumeConnection?.lifetime.abort();
         ws.data.replayScope = undefined;
         ws.data.cancel?.(); // RC2: abort the upstream when the client disconnects
       },

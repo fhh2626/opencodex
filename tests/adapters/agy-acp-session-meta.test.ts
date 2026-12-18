@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { agyDisabledTools, sessionNewFrame, sessionResumeFrame } from "../../src/adapters/agy-acp/acp";
+import { AGY_CLIENT_TOOL_DISABLED_BUILTINS, agyDisabledTools, sessionNewFrame, sessionResumeFrame } from "../../src/adapters/agy-acp/acp";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -22,7 +22,7 @@ describe("Antigravity session metadata", () => {
   });
   test("adapter sends disabled tools on session/new", async () => {
     const result = await run(script());
-    expect(result.sent.find(f => f.method === "session/new")?.params._meta).toEqual({ antigravity: { disabledTools: ["schedule"] } });
+    expect(result.sent.find(f => f.method === "session/new")?.params._meta).toEqual({ antigravity: { disabledTools: ["schedule", ...AGY_CLIENT_TOOL_DISABLED_BUILTINS] } });
   });
 
   test.each(["empty", "none"] as const)("instructs Gemini to answer without tools when no client tools are staged (%s)", async choice => {
@@ -80,7 +80,7 @@ describe("Antigravity session metadata", () => {
     });
     const params = result.sent.find(f => f.method === "session/new")?.params;
     expect(params?.mcpServers).toMatchObject([{ name: "opencodex" }]);
-    expect(params?._meta.antigravity.disabledTools).toEqual(["schedule"]);
+    expect(params?._meta.antigravity.disabledTools).toEqual(["schedule", ...AGY_CLIENT_TOOL_DISABLED_BUILTINS]);
     const prompt = result.sent.find(f => f.method === "session/prompt")?.params.prompt[0].text;
     expect(prompt).toContain('use only the tools the client exposes through the "opencodex" MCP server.');
     expect(prompt).toContain('tools from MCP servers connected to the client, as long as they are listed below.');

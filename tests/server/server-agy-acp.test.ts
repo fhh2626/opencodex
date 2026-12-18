@@ -1113,6 +1113,55 @@ describe.skipIf(process.platform === "win32")("antigravity-acp through the serve
     }
   });
 
+  describe("HTTP Chat session reuse", () => {
+    const apiKey = "ocx_data_agyresumefixture";
+    const keyed = (): OcxConfig => ({
+      ...config(),
+      apiKeys: [{ id: "agy-key", name: "agy", key: apiKey, createdAt: "2026-12-15T00:00:00.000Z" }],
+    });
+    const chatTurn = async (base: URL, messages: unknown[], headers: Record<string, string>) => {
+      const response = await fetch(new URL("/v1/chat/completions", base), {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ model, stream: false, messages }),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json() as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content;
+    };
+    const twoTurns = async (headers: Record<string, string>, sameThread = true) => {
+      const thread = crypto.randomUUID();
+      headers = { ...headers, "thread-id": thread };
+      const server = startServer(0);
+      try {
+        const first = [{ role: "system", content: "be brief" }, { role: "user", content: "hello" }];
+        const answer = await chatTurn(server.url, first, headers);
+        expect(answer).toContain("fake acp answer for gemini-4-argon");
+        const next = await chatTurn(server.url, [...first, { role: "assistant", content: answer }, { role: "user", content: "again" }],
+          sameThread ? headers : { ...headers, "thread-id": crypto.randomUUID() });
+        expect(next).toContain("fake acp answer for gemini-4-argon");
+      } finally {
+        await server.stop(true);
+      }
+      expect(recordedLaunches().filter(args => args[0] === "acp")).toHaveLength(2);
+      return readFileSync(methodsFile, "utf8").trim().split("\n").filter(method => /session\/(new|resume|load)$/.test(method));
+    };
+
+    test("an API-keyed loopback caller resumes the same durable session across agy processes", async () => {
+      saveConfig(keyed());
+      expect(await twoTurns({ "x-opencodex-api-key": apiKey })).toEqual(["session/new", "session/resume"]);
+    });
+
+    test("verified keyless loopback resumes only on the same thread", async () => {
+      saveConfig(keyed());
+      expect(await twoTurns({})).toEqual(["session/new", "session/resume"]);
+    });
+
+    test("a keyless loopback caller on another thread gets a fresh agy session", async () => {
+      saveConfig(keyed());
+      expect(await twoTurns({}, false)).toEqual(["session/new", "session/new"]);
+    });
+  });
+
   test("Responses WebSocket refuses frame-local automatic compaction before starting agy", async () => {
     saveConfig({ ...config(), websockets: true } as OcxConfig);
     const server = startServer(0);

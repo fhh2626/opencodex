@@ -66,9 +66,9 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   after workspace setup, re-probes a replacement and launches the verified real path. A cancelled request reaps its uncached probe without recording a verdict. The CLI owns its Google sign-in,
   and `src/adapters/agy-acp/profiles.ts` resolves the explicitly selected local CLI home once per turn. Turns and interactive profile sign-in use the scoped child environment plus the host's HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY settings (including lowercase); ALL_PROXY fills an unset scheme. The default inherits the host login; named accounts on POSIX use agy-owned private file storage and fail closed if unavailable. OpenCodex checks file metadata only. Thus the `antigravity-acp` row is keyless (`authKind: "key"`, `keyOptional`). The catalog lists configured models without creating a background ACP session. Each user turn validates the selected model and thought level against the CLI. A confirmed model with no thought option runs with CLI-managed thinking even if the client sends a global effort. The init wizard skips the key question
   and omits the key field for ACP. The login command prints the host sign-in command, and API-key validation
-  refuses ACP before any request. Key-optional LiteLLM still accepts a key or an environment reference. Structural config validation
+  refuses ACP before any request. Key-optional LiteLLM still accepts a key or an environment reference.
   The quota dashboard reads selected-profile usage through `src/providers/quota/agy-acp.ts`: CLI 1.5.20 or newer is required before the local `/usage` command runs, and its windows are display-only. Probes for one selected profile and binary run one at a time, and concurrent requests share a flight only for the same proxy route; cached reports are invalidated when that identity changes. An unconfirmed process-tree cleanup keeps the probe workspace. On Windows a probe whose `agy -p` exited by itself keeps its answer without a tree confirmation, because taskkill can only address a live leader.
-  (`src/config/schema/agy-acp-references.ts`) shares the static model roster in `src/providers/registry/agy-acp-models.ts`
+  Structural config validation (`src/config/schema/agy-acp-references.ts`) shares the static model roster in `src/providers/registry/agy-acp-models.ts`
   with the registry and refuses keys, pools, account settings,
   non-Gemini/Claude models and any use as a combo target, a combo's `decisionModel`, a subagent fallback, a managed subagent default, automatic compaction, a `memoryModels` phase or the
   `shadowCallIntercept` target. Validation masks credential-shaped diagnostic path segments. A disk
@@ -99,6 +99,8 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   Compact turns are refused before reasoning retention can write an archive. In a combo, the
   preflight refusal excludes the candidate without treating it as an attempted send.
   After fitting images, the adapter rechecks the selected profile authority and probed executable identity before launching the CLI.
+  The interactive-only and local-only request refusals in this entry are defaults that the
+  [delegation opt-in](#antigravity-acp-delegation-opt-in) lifts. The selector checks and load repairs above apply in both modes.
   Each `session/prompt` reserves and reports one physical inference send from
   the shared request budget, including a retried turn. Model selection is phase-aware and fails closed when the selected Gemini or Claude model is not
   confirmed against the current complete selector, including after a reply that reuses an opaque model ID.
@@ -106,14 +108,15 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   Selection rejects duplicate setting IDs, oversized snapshots and nested groups. The adapter ignores updates
   until it has a session ID and accepts updates only for that session. Permission requests are answered `cancelled`.
   The adapter rechecks any supplied continuation authority against the principal seed and thread before launch, dispatch and settlement. The authority reads the live configuration even through a request-scoped Messages view and follows the same credential precedence as new admissions. Threadless summaries check the principal without acquiring a conversation binding. Revocation or identity mismatch fails closed.
-  Each turn stages its own catalog. Direct aliases and lazy `call_mcp_tool` envelopes for the `opencodex` server resolve only advertised tools. An automatic catalog over 128 tools reduces to `exec` and optional `wait` only for a single bare freeform `exec` advertising `ALL_TOOLS` without a separate shell bridge. Other oversized automatic catalogs return `agy_acp_tool_catalog`.
+  Each turn stages its own catalog in canonical name order. Direct aliases and lazy `call_mcp_tool` envelopes for the `opencodex` server resolve only advertised tools. An automatic catalog over 128 tools reduces to `exec` and optional `wait` only for a single bare freeform `exec` advertising `ALL_TOOLS` without a separate shell bridge. Other oversized automatic catalogs return `agy_acp_tool_catalog`.
   Caller-advertised tools use the capture-only CodeBuddy MCP helper. `src/adapters/agy-acp/client-tools.ts` accepts
   direct tool aliases and ACP `call_mcp_tool` envelopes for the staged `opencodex` server only. Both formats must
   resolve unambiguously to a tool in the current catalog with a nonblank call ID. After child cleanup and durable
   settlement, the adapter returns distinct calls in order. If the prompt is still active, it sends `session/cancel`
   and collects additional valid calls until the reply or a 750 ms deadline. The host executes each under
   its own permissions. With `parallel_tool_calls: false`, only the first surviving call is saved and emitted.
-  Continuation requires exactly one result per host call ID, in any completion order. Each turn prompt directs the model to use only the current staged catalog,
+  Continuation requires exactly one result per host call ID, in any completion order. Transcript and retained-suffix digests bind each completed result's ID and error status. Older digests that omitted a retained result's status cannot authorize reuse.
+  Each turn prompt directs the model to use only the current staged catalog,
   including MCP tools exposed by the client, or answer without tools when the catalog is empty. The system prompt does
   not retain the initial catalog on resume. The policy rules out direct CLI calls
   to MCP servers and native tool fallback. With a staged host `read` tool, it directs host project and skill reads
@@ -125,6 +128,7 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   Updates are tracked by call ID so failures and cancellations not initiated by the adapter drop the affected call.
   Oversized trailing results share the available text budget, retaining each result ID, attachment and output tail.
   A frame veto on thread reuse survives an encrypted-task recovery reparse, even with an original socket thread.
+  Before the first SQLite quarantine write for a corrupted preparation, `continuation.ts` creates an empty `agy-acp-sessions.sqlite.quarantine-<lease digest>` marker. Cleanup retries a failed guarded write. Only a confirmed transition clears the marker. A dead preparation with a marker is quarantined rather than released. Only a completed database transition allows marker removal.
   `src/vision/plan.ts` leaves the ACP transcript untouched, including providers with a saved text-only hint. New inline user and tool-result images use the CLI's advertised ACP image capability and enforce per-image and aggregate encoded byte limits. If the CLI lacks image support, `src/server/responses/request-sidecar-auth.ts` can describe the verified outgoing prompt on a detached copy using the configured vision helper. An incomplete projection refuses the turn. The cursor keeps the original transcript, so new bindings never need a cache of descriptions for continuation. `continuation.ts` durably binds a verified local or credential-scoped caller and stable conversation ID to the agy ID under the selected profile. A creation is reserved before `session/new`, and its returned ID is saved before model setup or prompting. Neither the binding nor an ambiguous creation/send is dropped on timeout, cancellation, or process exit. The stored append-only cursor verifies prior transcript and answer and correlates each pending host tool ID to the native tool ID. Follow-ups and tool results send only appended content via `session/resume`. A recognized read error can fall back to advertised `session/load` for the same ID, whose reply must confirm that ID before prompting. Only a targeted session-not-found diagnostic can lead to automatic rebuild, after the same caller, scope, append-only cursor, and import admission checks. Rebuild requires an acknowledged previous answer and exactly one new user message, not a pending tool result or a potentially omitted answer. It uses the normal import validation and send budget. The existing ID remains bound until the candidate completes the user turn. Rebuild preserves any verified image description of the current prompt without changing the archive or cursor. A settled attempt can release its acknowledged candidate reservation only while its lease is still `preparing`. Starting the first candidate prompt advances the durable lease to `sending`, so neither a partial archive nor an uncertain user prompt can be repeated. Edited transcripts, mismatched profiles, ambiguous errors and unconfirmed sends cannot open another session. Ordinary direct, explicitly selected turns with stable identity import compatible unbound history by default unless `OPENCODEX_AGY_IMPORT_HISTORY=0` is set. `history-import.ts` imports text and completed tool exchanges as up to ten acknowledged archive fragments with 144,000 UTF-8 text bytes each, then the current user message. For Responses history, inline user and tool-result images are checked against the raw image sequence and interleaved at their original positions as native ACP blocks. A missing image capability refuses before `session/new`; image limits apply across the whole archive. The ingress budget funds the exact number of adapter-owned sends. A partial import cannot create a second session on retry. The original normalized transcript supplies the saved cursor; other historical attachments, provider-private reasoning and tool execution are not part of the import. `first-turn.ts` permits direct chat creation for the first ordinary user turn on a fresh thread, without a separate header. A dead preparation lease can be recovered without losing its ID; an unacknowledged prompt stays uncertain. `compaction.ts` recognizes Pi's standalone text summary request on Responses. The summary runs in an independent same-model ACP session with no chat binding. A successful summary records a durable HMAC receipt scoped to the authenticated caller, route, profile and model, with bounded oldest-first eviction. A new ordinary turn with the original chat ID can replace the native session only when the text matches that receipt and the retained history matches the previous accepted suffix and answer. Pi's split-turn format may reuse the exact prior summary for that thread; its new section still needs a receipt. Request bridges retain the original request's creation veto without forwarding retry metadata upstream. An atomic reservation prevents repeated creation for the same prior cursor. The previous session ID remains bound until the replacement prompt succeeds. The dedicated Compaction API remains unsupported. Ordinary prompt text caps at 180,000 UTF-8 bytes. Standalone summaries and verified post-compaction inputs allow up to 2 MiB of text without local omissions.
   An unbound import accepts Pi's well-formed leading user checkpoint verbatim as archive data. It accepts a new user turn after that checkpoint even if Pi retained no assistant messages. The checkpoint itself is not a current user turn or a summary receipt and does not change verification for a bound session.
   `src/adapters/agy-acp/images.ts` fits outgoing images, not archived history, before building the prompt. It rejects more than 100 outgoing image parts before parsing, tracks aggregate size incrementally and bounds codec work per request. Cancellation stops queued work and further attempts after an in-flight encode. Fitting runs once before spawn, with authority, profile and executable rechecked afterward. A verified missing-session rebuild reuses that fitted suffix and imports original archive images separately. The fitter demotes older images first to satisfy the 4 MiB individual and 6 MiB aggregate base64 limits. An image that still cannot fit becomes a text note; unsafe or undecodable inputs remain subject to the cap error. The original transcript still supplies the cursor.
@@ -156,12 +160,17 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   A completed Windows version probe can supply its version when the exited leader prevents taskkill from confirming
   cleanup. A POSIX probe requires group cleanup confirmation before supplying a version.
   `mapAcpUsage` in `src/adapters/agy-acp/acp.ts` and `mapAcpUsageUpdate` fold exclusive input, cache reads and cache writes into inclusive `OcxUsage.inputTokens`, retaining cache and thought counts when supplied. A final reply's measured usage supersedes live updates, which otherwise supply usage for captured tool turns. History imports use context usage to check capacity, not as billable input. When measured counts are available for every send in an import, sum the counts across the archive and the final prompt.
+  `src/adapters/agy-acp/transcript-usage.ts` raises the terminal context checkpoint to at least the estimated client transcript plus output without inflating measured billing counters.
+  `src/adapters/agy-acp/recovery.ts` classifies quota errors, transport failures and corrupted thinking signatures without exposing raw errors. An ambiguous send is not automatically replayed, and a corrupt signature quarantines the durable binding.
   Headless browser-unavailable authentication failures map to the fixed login-required response. A bounded stderr line scanner detects known harness failures without exposing child output and fails the turn through the normal cleanup path.
   The terminal event is published after cleanup settles. Coverage:
   `tests/adapters/agy-acp-client-tools.test.ts`, `tests/adapters/agy-acp-catalog-images.test.ts`, `tests/adapters/agy-acp-session-resume.test.ts`,
   `tests/adapters/agy-acp-adapter.test.ts`, `tests/adapters/agy-acp-protocol.test.ts`,
-  `tests/adapters/agy-acp-policy.test.ts`, `tests/config/agy-acp-config.test.ts`,
+  `tests/adapters/agy-acp-policy.test.ts`, `tests/adapters/agy-acp-builtin-permission.test.ts`,
+  `tests/adapters/agy-acp-recovery.test.ts`, `tests/adapters/agy-acp-idle-resume.test.ts`,
+  `tests/config/agy-acp-config.test.ts`,
   `tests/server/server-agy-acp.test.ts` covers all three HTTP surfaces and frame-local automatic compaction.
+  Explicit local task delegation (`src/agy-delegation/`, `ocx agy-task`) reuses the leaf binary, env, process, redaction, and ACP framing modules separately from `adapter.ts` and leaves these provider routing restrictions unchanged; see [Explicit Antigravity Task Delegation](../agy-delegation.md).
 - `devin` is direct for a related reason. It streams Cognition's
   `ApiServerService/GetChatMessage` over Connect-RPC from `runTurn` with hand-written protobuf
   framing, so like Cursor it never travels the `buildRequest`/`parseStream` path. Login is
@@ -242,6 +251,25 @@ Behavior that belongs to a wire asks the registry for the adapter's resolved wir
 Codex Spark retirement removes model-specific exceptions from the Responses adapter, without
 changing contract inheritance or generic Responses Lite handling; see
 [Responses transport](../transports/responses.md#responses-httpsse).
+
+## Antigravity ACP delegation opt-in
+
+Setting `OCX_AGY_ACP_DELEGATION=1` at process startup (`AGY_ACP_DELEGATION` in `src/adapters/agy-acp/acp.ts`, read
+once at module load and imported by `src/adapters/agy-acp/policy.ts`) makes `agyAcpPolicyRefusal` return no refusal,
+which lifts both the interactive-only and local-only refusals for every request that authentication and admission
+accept and whose route resolves to this provider. Direct and hub-linked subagent turns that select the provider can
+therefore reach it. Regardless of delegation or client catalog, the adapter restricts local built-ins on
+`session/new`, `session/resume` and `session/load`. This disables the `AGY_CLIENT_TOOL_DISABLED_BUILTINS` set
+while leaving `search_web` available. Explicit `agy-task` delegation
+(`src/agy-delegation/runner.ts`) builds its own frame without the flag and keeps the CLI's tools. The opt-in adds no selector. Config rules do not change:
+`src/config/schema/agy-acp-references.ts` still refuses the provider as a direct combo target, combo `decisionModel`
+and unattended selector, disk loads still repair those selectors, and salvage still drops a hand-edited combo that
+names it. An unqualified model ID or an existing redirect that already resolves to the provider can still reach it.
+Provider field checks, authentication, admission and quotas are unchanged. The opt-in does not grant a durable
+principal to ephemeral Link leases. Clients with a verified durable identity can use the selected Google account's
+quota, so the opt-in is for one user's own clients. The flag lives in the process
+environment, so opting out takes a stop and a fresh start without it. Saved config needs no change. Unset, or with any
+other value, the policy is the default described above.
 
 ## Wrapper-cycle and runtime validation policy
 
@@ -412,6 +440,8 @@ Video is the one kind whose carrier depends on the model. `src/adapters/video-in
 checks the normalized request's `video` parts (`src/responses/video-input.ts`) after the typed
 scan, which refuses an `input_video` block outside user or developer content because no
 converter there builds a part.
+
+OpenAI video understanding (#9564) has no translated carrier on any wire: the typed scan classifies an `input_video_reference` part and the `video_metadata_call`, `video_read_call` and matching `*_output` items as video, including inside `agent_message` content and shell outputs whose unknown parts the parser would drop, so every translated adapter refuses them with `unsupported_input_modality`, while native Responses passthrough forwards them and the hosted `video_read` declaration verbatim from the raw body (deniable per provider through `unsupportedHostedTools`; the two call types keep their ids under `store: false`). A `video_read` declaration is a nameless hosted tool for the undeclared-tool guard, and either video call satisfies a combo `tool_choice: "required"` contract.
 
 Every inline video goes through one decoder, `parseMediaDataUrl` in `src/lib/media-data-url.ts`,
 called as `parseInlineVideo` with the `MAX_INLINE_VIDEO_BYTES` (50 MiB decoded) cap. It accepts

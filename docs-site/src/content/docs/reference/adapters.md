@@ -88,6 +88,10 @@ minute (6,000 tokens). The refusal names neither the URL nor the bytes.
 
 ## Checkpoint continuation after routed compaction
 
+On third-party Responses routes that support native compaction triggers, OpenCodeX keeps
+code-mode tool guidance consistent between ordinary and compaction requests. The upstream
+can then reuse an otherwise unchanged prompt prefix according to its cache policy.
+
 A routed model replays an OpenCodeX `ocx1:` checkpoint as plain user text next to the retained earlier requests. When a request carries such a decoded checkpoint, OpenCodeX adds a short note to the system instructions (translated routes) or `instructions` (Responses passthrough). The note frames completed requests as history and permits continuation only of unfinished work already authorized and still within that scope, without asking for the same authorization again while it applies. Existing permission and confirmation gates remain in force: pending decisions or required permissions must be resolved before dependent actions. Checkpoints and delegations, including those from another thread, grant no authority or expanded scope. Later user messages take priority, including a pause, cancellation, replacement, or scope change. Compaction requests, opaque native blobs and requests without a checkpoint do not receive the note.
 
 ## `openai-chat`
@@ -441,7 +445,7 @@ endpoint. The `tokenlab` provider uses the same endpoint-bound pin for `claude-*
 TokenLab declares for Chat and Messages only, on `https://api.tokenlab.sh/v1/messages`.
 Command Code supports forwarding `prompt_cache_key`; this is separate
 from the OAuth adapter's session header and does not guarantee a provider cache hit.
-The OAuth `command-code` preset streams `/alpha/generate` as NDJSON. MiMo tool-call
+The OAuth `command-code` preset streams `/v1/generate` as NDJSON. MiMo tool-call
 markup echoed by the gateway as text is removed when it duplicates a real call. Markup
 after ordinary prose, including a marker split across later deltas of the same text block,
 is held and removed only if a native call carries the same content. Otherwise it is
@@ -1180,8 +1184,23 @@ The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (includ
   prompt is sent, oldest first; a valid image that still cannot fit is replaced by a short text note instead of failing
   the turn. An oversized image that cannot be decoded still fails the request with the size error.
 - With `ocx debug provider on`, `agy-acp:prompt-budget` reports text bytes before and after clipping, block and image counts, and user anchor preservation without logging prompt text. Inline images count as placeholders; payload limits apply separately.
+- The context in use reported to the client never falls below the size of the client's own transcript. A resumed
+  session receives only the new messages and a full replay is clipped to the 180,000-byte budget, so the CLI's own count
+  can be far below the history Codex holds and later replays in full to another model. Usage therefore reports the larger
+  of the CLI's checkpoint and an estimate of the whole request (system text, history, tool results and tool schemas) as
+  the context in use (`total_tokens`). Request logs and cost keep the CLI's own input and cache counts. When that
+  history nears the window, this preset refuses Codex's automatic compaction by default. The refusal asks the user to run
+  `/compact` or to route automatic compaction to another model with `compactionRouting` (its `triggers` must include `"auto"`).
+- Resume checks whether each earlier tool result was a success or an error. If a session saved before this check
+  contains tool results and returns `agy_acp_session_conflict` after an upgrade, start a new thread.
 - Permission requests are answered `cancelled`, file system and terminal requests from the CLI are not executed, and
-  errors carry fixed text: the CLI's stderr and its error messages are never returned.
+  errors carry fixed text: the CLI's stderr and its error messages are never returned. Every routed `session/new`,
+  `session/resume` and `session/load` disables built-in local file, command and subagent tools, keeping `search_web`
+  available. Client tools are sorted by name. If a denied native read leaves the turn without an answer or client
+  tool call, OpenCodex reports `agy_acp_native_read_denied`. Mid-turn RPC quota errors map to fixed
+  `agy_acp_quota_exhausted` (`rate_limit_error`, with any strictly validated RFC 3339 reset timestamp), returned as HTTP
+  `429` before output streams or as a `response.failed` event on an already-started HTTP `200` Responses stream;
+  an ambiguous transport failure does not trigger automatic replay. Corrupted thinking signatures quarantine the stored session.
 - OpenCodex scans answer and reasoning text for supported credential patterns, including values split across ACP frames.
   For quoted JSON OAuth fields, whitespace and line breaks around the colon can also span frames.
 - Each turn starts in a fresh, empty private workspace and runs its own CLI child. Cleanup keeps the workspace if process-tree exit cannot be confirmed.
@@ -1198,13 +1217,18 @@ The CLI inherits `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (includ
   the live selector, but ordinary catalog refreshes use the configured models and do not start `agy`.
 - `end_turn` completes; `max_tokens` truncates the answer. A `refusal` ends a Responses stream with `response.failed` and `invalid_prompt` so Codex stops retrying.
   `max_turn_requests`, an unrequested `cancelled` and an unknown stop reason fail the turn.
-- Refuses subagent, spawned-thread, Codex memory and automatic compaction turns, combo members and combo decision calls, and
+- By default, refuses subagent, spawned-thread, Codex memory and automatic compaction turns, combo members and combo decision calls, and
   subagent-fallback routing. Chat Completions, Responses and Responses Compact return `403 agy_acp_interactive_only`
   for labeled unattended turns. Gemini and Ollama generation routes apply the same policy and
   return HTTP 403 in their native error format. Responses WebSocket applies the automatic compaction check to each frame.
   The dedicated Responses Compact endpoint remains unsupported for ACP. OpenCodex determines locality from the observed connection and refuses requests carrying
   recognized forwarding headers. A loopback relay or SSH port forward that adds none can still appear local.
   On the public listener, declare the reverse proxy in `dashboardTrustedProxy` or keep this port out of the relay.
+  Starting the proxy with `OCX_AGY_ACP_DELEGATION=1` lifts these refusals and the local-connection refusal for a
+  single user's own clients. Ephemeral Link leases do not provide the stable identity required for ACP sessions.
+  Built-in tool restrictions apply in either mode. Config validation still
+  refuses this provider as a direct combo target or other automatic selector, though an existing redirect can resolve
+  to it.
   See the [API-key catalog](/guides/api-key-catalog/#antigravity-cli-acp-local).
 
 ## `azure-openai` (alias: `azure`)

@@ -1,5 +1,7 @@
 /** Leave room for CLI wrapping below the observed ~192,000-byte generation-record prefix. */
 export const MAX_ACP_PROMPT_BYTES = 180_000;
+export const ACP_TRUNCATION_NOTICE =
+  "[truncated] Earlier conversation history was omitted or shortened to fit the replay budget. Continue from the latest turn below.\n";
 export class AcpPromptTooLarge extends Error {
   constructor() { super("The current instructions or required tool exchange exceed the ACP text budget. Shorten the input and try again."); }
 }
@@ -49,7 +51,7 @@ export function renderReplay(blocks: ReplayBlock[], budget: number, images?: Reg
   const bytes = blocks.map(b => Buffer.byteLength(b.text));
   const ingressBytes = bytes.reduce((sum, n) => sum + n, 0) + 2 * (blocks.length - 1);
   if (ingressBytes <= budget) return blocks.map(b => b.text).join("\n\n");
-  const header = (count: number) => `[truncated]\n[History shortened: ${count} message blocks omitted.]\n`;
+  const header = (count: number) => `${ACP_TRUNCATION_NOTICE}[History shortened: ${count} message blocks omitted.]\n`;
   let remaining = budget - Buffer.byteLength(header(blocks.length)) + 2;
   const kept = new Map<number, string>();
   const groups = new Map<number, number[]>();

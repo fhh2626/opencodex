@@ -15,10 +15,8 @@ import { createAgyAcpAdapter, AGY_ACP_ARGS, type AgyAcpDeps } from "../../src/ad
 import { agyChildEnv } from "../../src/adapters/agy-acp/env";
 import { clearAgyVersionCacheForTests } from "../../src/adapters/agy-acp/binary";
 import {
-  MAX_ACP_IMAGE_ENCODED_BYTES,
-  MAX_ACP_LINE_BYTES,
-  MAX_ACP_PROMPT_BYTES,
-  acpPromptBlocks, AcpPromptTooLarge,
+  MAX_ACP_IMAGE_ENCODED_BYTES, MAX_ACP_LINE_BYTES, MAX_ACP_PROMPT_BYTES,
+  acpPromptBlocks, AcpPromptTooLarge, AGY_CLIENT_TOOL_DISABLED_BUILTINS,
   MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES,
 } from "../../src/adapters/agy-acp/acp";
 import { AgyAcpTreeCleanupError, createTurnWorkspace, reapProcessTree, type AgyAcpChild } from "../../src/adapters/agy-acp/process";
@@ -1000,7 +998,7 @@ describe("agy acp turn", () => {
     expect(methods(h)).toEqual(["initialize", "session/new", "session/prompt"]);
     expect(h.sent[0]!.params).toMatchObject({ protocolVersion: 1, clientCapabilities: {} });
     expect(h.sent[1]!.params).toEqual({ cwd: "/tmp/ocx-agy-acp-test", mcpServers: [],
-      _meta: { antigravity: { disabledTools: ["schedule"] } } });
+      _meta: { antigravity: { disabledTools: ["schedule", ...AGY_CLIENT_TOOL_DISABLED_BUILTINS] } } });
     // Safe thinking text precedes the answer, and the pending suffix flushes before done.
     expect(h.events).toEqual([
       { type: "thinking_delta", thinking: "thinking" },
@@ -1348,6 +1346,7 @@ describe("host tools and multimodal replay", () => {
     expect(first.sent.find(frame => frame.id === 101)?.result).toEqual({ outcome: { outcome: "cancelled" } });
     const start = first.events.find(event => event.type === "tool_call_start");
     expect(start?.name).toBe(tool.name);
+    expect(start?.id).toMatch(/^call_[A-Za-z0-9]{32}$/);
     expect(first.events.find(event => event.type === "tool_call_delta")).toMatchObject({
       arguments: JSON.stringify({ rows: [{ text: "café", ready: false }, null] }),
     });
@@ -1796,6 +1795,7 @@ describe("host tools and multimodal replay", () => {
       api.request(201, "session/request_permission", { sessionId: "s1", toolCall: { ...call, name: "shell" } });
       api.request(202, "session/request_permission", { sessionId: "another-session", toolCall: call });
       api.notify({ sessionUpdate: "tool_call", ...call, status: "failed" });
+      api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
       api.reply(frame.id, { stopReason: "end_turn" });
       return true;
     }), { parsed: withTool(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });

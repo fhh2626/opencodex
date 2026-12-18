@@ -100,18 +100,19 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
   const { request, declared } = boundedCatalog(parsed);
   const bridge = buildCodeBuddyToolBridge(request);
   if (declared !== undefined) debugProviderDiagnostic("agy-acp", "tool-catalog", { declared, exposed: bridge.tools.length });
-  const names = new Map(bridge.tools.map(tool => [
+  const ordered = [...bridge.tools].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const names = new Map(ordered.map(tool => [
     `mcp_${CODEBUDDY_MCP_SERVER_NAME}_${tool.name}`,
     { wire: bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name)!, schema: tool.inputSchema },
   ]));
-  const lazyNames = new Map(bridge.tools.map(tool => [
+  const lazyNames = new Map(ordered.map(tool => [
     tool.name,
     { wire: bridge.emittedNameMap.get(CODEBUDDY_MCP_TOOL_PREFIX + tool.name)!, schema: tool.inputSchema },
   ]));
   const servers = [];
   if (names.size) {
     const catalog = join(tmp, "client-tools.json");
-    const tools = bridge.tools.map(tool => ({ ...tool, inputSchema: fillMissingArrayItems(tool.inputSchema) }));
+    const tools = ordered.map(tool => ({ ...tool, inputSchema: fillMissingArrayItems(tool.inputSchema) }));
     const text = JSON.stringify(tools);
     // Filling missing `items` can grow a schema past the capture helper's limits.
     parseToolCatalog(text);
@@ -143,7 +144,7 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
     if (!(props && typeof props === "object" && Object.hasOwn(props, "toolSummary"))) delete args.toolSummary;
     jsonUtf8Bytes(args, TRANSLATOR_MAX_CALL_ARGUMENT_BYTES, TOOL_ARGUMENT_SHAPE);
     // Each ACP session may number calls starting at one. Responses ids must be unique across sessions.
-    const hostId = "call_" + randomUUID();
+    const hostId = "call_" + randomUUID().replaceAll("-", "");
     return { id: call.toolCallId, hostId, events: [
       { type: "tool_call_start", id: hostId, name: tool.wire },
       { type: "tool_call_delta", arguments: JSON.stringify(args) },
@@ -154,6 +155,7 @@ export async function stageClientTools(parsed: OcxParsedRequest, tmp: string) {
   const instruction = names.size ? [
     'For this turn, use only the tools the client exposes through the "opencodex" MCP server. This includes both the client’s own tools and tools from MCP servers connected to the client, as long as they are listed below. Disregard tool lists from earlier turns.',
     CLIENT_TOOL_RESTRICTION,
+    'Always use the tools of the "opencodex" MCP server for local file, directory, and command work; never call built-in file or command tools. The temporary workspace is separate and built-in local tool permissions are denied.',
     'Call a listed alias directly, or use call_mcp_tool only to reach a listed tool on the "opencodex" server. If no listed tool fits, answer without tools when possible or explain what is unavailable.',
     ...(hostRead ? [`Host file reads, including skill files outside the project, must use the supplied client read tool. Call mcp_${CODEBUDDY_MCP_SERVER_NAME}_${hostRead.name} or use call_mcp_tool with ServerName=${CODEBUDDY_MCP_SERVER_NAME}, ToolName=${hostRead.name}, and the client read arguments. Do not use native read_file for host paths; the CLI runs in a separate empty workspace and cannot approve those reads.`] : []),
     parsed.options.parallelToolCalls === false ? 'Use one client tool at a time.'

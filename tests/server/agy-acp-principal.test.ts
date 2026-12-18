@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { openAgySessionStore, sessionKey } from "../../src/adapters/agy-acp/continuation";
 import { resolveAgyAcpPrincipalSeed } from "../../src/server/agy-acp-principal";
 import { resolveResponsesApiAuth } from "../../src/server/auth-cors";
+import { leaseKeyFingerprint } from "../../src/lib/link-lease-keys";
 import type { OcxParsedRequest } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -28,6 +29,17 @@ describe("durable ACP request ownership", () => {
     expect(seed("0.0.0.0", req)).toBeUndefined();
     expect(seed("0.0.0.0", request("wrong-key"))).toBeUndefined();
     expect(seed("0.0.0.0", request(fixtureKey))).toBeDefined();
+  });
+
+  test("an admitted ephemeral Link lease cannot acquire a durable ACP principal", () => {
+    const token = crypto.randomUUID();
+    const req = request(token);
+    const config = { hostname: "0.0.0.0", apiKeys: keys, linkIngress: {
+      allowedKeyIds: new Set<string>(), leaseKeys: [{ keyId: "lease", fingerprint: leaseKeyFingerprint(token) }],
+    } };
+    const admission = resolveResponsesApiAuth(req, config);
+    expect(admission).toMatchObject({ kind: "configured", keyId: "lease" });
+    expect(resolveAgyAcpPrincipalSeed(req, config, admission ?? undefined)).toBeUndefined();
   });
 
   test("the same thread maps to a saved native ID in a new process, without collapsing callers", async () => {

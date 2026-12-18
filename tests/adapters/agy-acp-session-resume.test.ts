@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openAgySessionStore } from "../../src/adapters/agy-acp/continuation";
+import { createTurnWorkspace } from "../../src/adapters/agy-acp/process";
+import { continuationInput, openAgySessionStore, sessionCursor } from "../../src/adapters/agy-acp/continuation";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { errorCode, parsed, run, script, terminal } from "../fixtures/agy-acp/harness";
 
@@ -67,6 +68,68 @@ test("identical histories across principals resume only the matching durable ses
       expect(terminal(resumed)).toMatchObject([{ type: "done", usage: { inputTokens: 10000, outputTokens: 240,
         cachedInputTokens: 7500, cacheCreationInputTokens: 200, reasoningOutputTokens: 90 } }]);
     }
+  } finally { await removeTreeWithRetry(home); }
+});
+
+test("tool-result resume validates earlier call/result associations and sends only the native delta", () => {
+  const request = parsed();
+  const call = (id: string) => ({ type: "toolCall" as const, name: "read", id, arguments: {} });
+  const result = (toolCallId: string) => ({ role: "toolResult" as const, toolCallId, toolName: "read", content: "identical", isError: false, timestamp: 1 });
+  const prefix = [...request.context.messages, { role: "assistant" as const, content: [call("a"), call("b")], timestamp: 1 }];
+  const history = [...prefix, result("a"), result("b")];
+  const cursor = JSON.stringify(sessionCursor(history, "", { host: "last", native: "original" }));
+  const tail = [{ role: "assistant" as const, content: [call("last")], timestamp: 2 }, result("last")];
+  request.context.messages = [...history, ...tail];
+  expect(continuationInput(request, cursor)?.context.messages).toEqual([result("original")]);
+  request.context.messages = [...prefix, result("b"), result("a"), ...tail];
+  expect(continuationInput(request, cursor)).toBeUndefined();
+  const failed = [...prefix, { ...result("a"), isError: true }, result("b")];
+  request.context.messages = [...failed, ...tail];
+  expect(continuationInput(request, cursor)).toBeUndefined();
+  const failedCursor = JSON.stringify(sessionCursor(failed, "", { host: "last", native: "original" }));
+  expect(continuationInput(request, failedCursor)?.context.messages).toEqual([result("original")]);
+  request.context.messages = [...history, ...tail];
+  expect(continuationInput(request, failedCursor)).toBeUndefined();
+});
+
+test("a compacted prefix cannot resume or replace a real pending tool session", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ocx-agy-prefix-"));
+  const deps = { openSessionStore: () => openAgySessionStore(home), createWorkspace: () => createTurnWorkspace(home) };
+  const request = parsed({ _agyAcpThreadId: crypto.randomUUID() });
+  request.context.tools = [{ name: "read", description: "Read", parameters: { type: "object", properties: {} } }];
+  try {
+    const first = await run(script((frame, api) => {
+      if (frame.method !== "session/prompt") return;
+      api.notify({ sessionUpdate: "tool_call", name: "mcp_opencodex_read", toolCallId: "native-read", rawInput: {} });
+      api.reply(frame.id, { stopReason: "end_turn" });
+      return true;
+    }, { resume: true }), { parsed: request, deps });
+    expect(terminal(first)).toMatchObject([{ type: "done", stopReason: "tool_use" }]);
+    const id = first.events.find(e => e.type === "tool_call_start")!.id;
+    const tail = [{ role: "assistant" as const, timestamp: 1, content: [{ type: "toolCall" as const, name: "read", id, arguments: {} }] },
+      { role: "toolResult" as const, timestamp: 2, toolName: "read", toolCallId: id, content: "contents", isError: false }];
+    const original = request.context.messages;
+    for (const prefix of [[], [{ role: "user" as const, content: "compacted", timestamp: 0 }]]) {
+      request.context.messages = [...prefix, ...tail];
+      const refused = await run(script(undefined, { resume: true }), { parsed: request, deps });
+      expect(errorCode(refused)).toBe("agy_acp_session_conflict");
+      expect(refused.spawned).toBe(0);
+      expect(refused.sent).toEqual([]);
+    }
+    request.context.messages = [...original, ...tail];
+    const resumed = await run(script(undefined, { resume: true }), { parsed: request, deps });
+    expect(resumed.sent.map(f => f.method)).toEqual(["initialize", "session/resume", "session/prompt"]);
+    expect(resumed.sent[1]!.params.sessionId).toBe("s1");
+    expect(resumed.cwd).not.toBe(first.cwd);
+    expect(JSON.stringify(resumed.sent[2]!.params.prompt)).toContain("native-read");
+    expect(terminal(resumed)).toMatchObject([{ type: "done" }]);
+    request.context.messages = [...original, tail[0]!, { ...tail[1]!, isError: true },
+      { role: "assistant", content: [{ type: "text", text: "hello" }], timestamp: 3 },
+      { role: "user", content: "next", timestamp: 4 }];
+    const edited = await run(script(undefined, { resume: true }), { parsed: request, deps });
+    expect(errorCode(edited)).toBe("agy_acp_session_conflict");
+    expect(edited.spawned).toBe(0);
+    expect(edited.sent).toEqual([]);
   } finally { await removeTreeWithRetry(home); }
 });
 

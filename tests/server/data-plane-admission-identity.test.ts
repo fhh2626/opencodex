@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { contextRelayActivated } from "../../src/codex/context-compat";
 import { saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
-import { agyAcpThreadIdForFrame, buildResponsesWsData } from "../../src/server/ws-bridge";
+import { acpResumeConnectionForFrame, agyAcpThreadIdForFrame, buildResponsesWsData, type WsData } from "../../src/server/ws-bridge";
 import { isAgyAcpPrincipalSeedCurrent, resolveAgyAcpPrincipalSeed } from "../../src/server/agy-acp-principal";
 import { captureAgyAcpIngress } from "../../src/server/responses/agy-acp-preflight";
 import { linkAdvisorPlanConfig } from "../../src/server/responses/advisor-plan-slot";
@@ -25,12 +25,41 @@ import { parsed as acpRequest, run, script, errorCode } from "../fixtures/agy-ac
 import { PI_SUMMARY_INSTRUCTION } from "../../src/adapters/agy-acp/compaction";
 import type { HandleResponsesOptions } from "../../src/server/responses/core-options";
 import type { OcxConfig, OcxParsedRequest } from "../../src/types";
+import { clearKeptCursorSessionsForTests, keepCursorSession, systemPromptKey, takeKeptCursorSession as takeKeptSession } from "../../src/adapters/cursor-acp/session-cache";
+import { canonicalToolsKey } from "../../src/adapters/cursor-acp/client-tools";
+import { runWithRequestPeer } from "../../src/lib/request-peer-scope";
+import { acpResumeOwner, httpAcpResumeOwner, selectLocalResumeOwner } from "../../src/server/responses/replay-owner";
+import { notifyLiveConfigObservers } from "../../src/lib/state-store-registrations";
+import { createWebsocketHandler } from "../../src/server/index/websocket-handler";
+import { mintConnectionReplayScope, releaseConnectionReplayScope } from "../../src/responses/state/connection-scope";
 import { OPENAI_PROVIDER_TIER_VERSION } from "../../src/types";
 import { DEFAULT_SUBAGENT_MODELS, SUBAGENT_MODELS_VERSION } from "../../src/config/subagent-models";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const ACP_THREAD = "fixture-thread";
 const acpHeaders = () => new Headers({ "thread-id": ACP_THREAD });
+const acpLoopbackSocket = () => buildResponsesWsData(acpHeaders(), { kind: "loopback", source: "loopback" },
+  undefined, undefined, undefined, undefined, mintConnectionReplayScope(ACP_THREAD));
+const acpOwnerOf = (connection: WsData["acpResumeConnection"]) => acpResumeOwner(undefined, ACP_THREAD, connection, { apiKeys: [] });
+
+/** Keep a tool-call session under `owner` and build the follow-up that would claim it. */
+function keptAcpSession(owner: NonNullable<ReturnType<typeof acpResumeOwner>>, callId = "fixture-call") {
+  let removals = 0;
+  const removed = Promise.withResolvers<void>();
+  const workspace = { dir: "fixture", tmp: "fixture", remove: async () => { removals++; removed.resolve(); } };
+  const followUp = acpRequest({ _acpResumeOwner: owner });
+  followUp.context.systemPrompt = [];
+  followUp.context.messages = [
+    { role: "user", content: "fixture request" },
+    { role: "assistant", content: [{ type: "toolCall", id: callId, name: "read_fixture", arguments: {} }] },
+    { role: "toolResult", toolName: "read_fixture", toolCallId: callId, content: "fixture result", isError: false },
+  ];
+  keepCursorSession({ owner, sessionId: "fixture-session", workspace, model: followUp.modelId,
+    systemKey: systemPromptKey(followUp), toolsKey: canonicalToolsKey(followUp), profileKey: "fixture", executableIdentity: "fixture",
+    prefixMessages: followUp.context.messages.slice(0, 2), lastToolCallIds: [callId], supportsResume: true, supportsLoad: false });
+  return { workspace, followUp, removed: removed.promise, removals: () => removals };
+}
+
 const turnMetadata = (value: Record<string, unknown>) => ({ "x-codex-turn-metadata": JSON.stringify(value) });
 
 describe("durable ACP frame thread identity", () => {
@@ -72,7 +101,7 @@ describe("durable ACP frame thread identity", () => {
 
   test("the upgrade payload carries the durable seed and no socket-owned resume object", () => {
     const admission = { kind: "loopback", source: "loopback" } as const;
-    const payload = buildResponsesWsData(acpHeaders(), admission, undefined, undefined, undefined, undefined, undefined, "fixture-seed");
+    const payload = buildResponsesWsData(acpHeaders(), admission, undefined, undefined, undefined, undefined, undefined, undefined, "fixture-seed");
     expect(payload.agyAcpPrincipalSeed).toBe("fixture-seed");
     expect("acpResumeConnection" in payload).toBe(false);
   });
@@ -155,6 +184,175 @@ function stampAgyForTest(options: Partial<HandleResponsesOptions>, req: Request,
   captureAgyAcpIngress(options as HandleResponsesOptions, req, config, {}).stamp(parsed, ACP_THREAD);
   return parsed;
 }
+
+test("Claude/Cursor continuation authority requires a verified principal and the same thread-bound socket", () => {
+  const headers = new Headers({ "thread-id": "fixture-thread" });
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const config = remoteConfig();
+  const principal = (index: number) => resolveContextPrincipal(request({ "x-api-key": config.apiKeys![index]!.key }), config, admission);
+  const a = principal(0);
+  const b = principal(1);
+  const socket = () => buildResponsesWsData(headers, admission, undefined, undefined, undefined, undefined, undefined, a);
+  const first = socket().acpResumeConnection;
+  const second = socket().acpResumeConnection;
+  const retained = acpResumeOwner(a, "fixture-thread", first, config);
+  const key = retained?.key;
+  expect(key).toBeDefined();
+  expect(acpResumeOwner(a, "fixture-thread", first, config)?.key).toBe(key);
+  expect(acpResumeOwner(b, "fixture-thread", first, config)).toBeUndefined();
+  expect(acpResumeOwner(a, "fixture-thread", second, config)?.key).not.toBe(key);
+  expect(acpResumeOwner(undefined, "fixture-thread", first, config)).toBeUndefined();
+  expect(acpResumeOwner(a, "different-thread", first, config)).toBeUndefined();
+  expect(acpResumeOwner(a, "fixture-thread", undefined, config)).toBeUndefined();
+  expect(retained?.signal.aborted).toBe(false);
+  expect(acpResumeOwner(a, "fixture-thread", first, { apiKeys: [] })).toBeUndefined();
+  expect(retained?.signal.aborted).toBe(true);
+  expect(acpResumeOwner(a, "fixture-thread", first, config)).toBeUndefined();
+  expect(buildResponsesWsData(new Headers(), admission).acpResumeConnection).toBeUndefined();
+});
+
+test("revoking an API key retires its keyed HTTP ACP sessions without another request and keeps other keys", () => {
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const config = remoteConfig();
+  const principal = (index: number) => resolveContextPrincipal(request({ "x-api-key": config.apiKeys![index]!.key }), config, admission);
+  const revoked = httpAcpResumeOwner(principal(0), "fixture-thread", config)!;
+  const kept = httpAcpResumeOwner(principal(1), "fixture-thread", config)!;
+  expect(httpAcpResumeOwner(principal(0), "fixture-thread", config)?.signal).toBe(revoked.signal);
+  notifyLiveConfigObservers({ ...config, apiKeys: config.apiKeys!.slice(1) });
+  expect(revoked.signal.aborted).toBe(true);
+  expect(kept.signal.aborted).toBe(false);
+});
+
+test("explicit HTTP continuation selectors stay on the fresh ACP session path", () => {
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const config = remoteConfig();
+  const principal = resolveContextPrincipal(request({ "x-api-key": config.apiKeys![0]!.key }), config, admission);
+  expect(httpAcpResumeOwner(principal, "fixture-thread", config, { model: "antigravity-acp/gemini-3.8-flash", input: [] })).toBeDefined();
+  expect(httpAcpResumeOwner(principal, "fixture-thread", config, { previous_response_id: "resp_1" })).toBeUndefined();
+  expect(httpAcpResumeOwner(principal, "fixture-thread", config, { conversation: "conv_1" })).toBeUndefined();
+  expect(httpAcpResumeOwner(principal, "fixture-thread", config, { stream_id: undefined })).toBeUndefined();
+});
+
+test.each(["claude-cli", "cursor-acp"])("%s resume requires local admission and isolates HTTP from sockets and durable AGY", adapter => {
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const config = remoteConfig();
+  const principal = resolveContextPrincipal(request({ "x-api-key": config.apiKeys![0]!.key }), config, admission);
+  const parsed = {} as OcxParsedRequest;
+  const connection = buildResponsesWsData(acpHeaders(), admission, undefined, undefined, undefined, undefined, undefined, principal).acpResumeConnection!;
+  const select = (target: string, options: Partial<HandleResponsesOptions>, local = true) => runWithRequestPeer({ local }, () => {
+    selectLocalResumeOwner(parsed, target, options as HandleResponsesOptions, principal, ACP_THREAD, config, {});
+    return parsed._acpResumeOwner;
+  });
+  const http = select(adapter, { admission });
+  expect(http).toBeDefined();
+  const socket = select(adapter, { admission, inboundTransport: "websocket", acpResumeConnection: connection });
+  expect(socket).toBeDefined();
+  expect(socket!.key).not.toBe(http!.key);
+  expect(select("agy-acp", { admission })).toBeUndefined();
+  expect(select(adapter, { admission }, false)).toBeUndefined();
+  expect(select(adapter, {})).toBeUndefined();
+  expect(select(adapter, { admission, inboundTransport: "websocket" })).toBeUndefined();
+  connection.lifetime.abort();
+  expect(socket!.signal.aborted).toBe(true);
+  expect(http!.signal.aborted).toBe(false);
+});
+
+test("keyless ACP uses the live server-issued loopback connection without granting a principal", () => {
+  const headers = new Headers({ "thread-id": "fixture-thread" });
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const scope = mintConnectionReplayScope("fixture-thread")!;
+  const socket = (proof?: typeof scope) => buildResponsesWsData(headers, admission, undefined, undefined, undefined, undefined, proof);
+  const original = socket(scope).acpResumeConnection;
+  const config = { apiKeys: [] };
+  const retained = acpResumeOwner(undefined, "fixture-thread", original, config)!;
+  expect(retained.key).toBeDefined();
+  expect(acpResumeOwner(undefined, "fixture-thread", original, config)?.key).toBe(retained.key);
+  expect(socket().acpResumeConnection).toBeUndefined();
+  const reconnect = socket(mintConnectionReplayScope("fixture-thread")).acpResumeConnection;
+  expect(acpResumeOwner(undefined, "fixture-thread", reconnect, config)?.key).not.toBe(retained.key);
+  expect(acpResumeOwner(undefined, "other-thread", original, config)).toBeUndefined();
+  expect(acpResumeOwner("a-named-principal", "fixture-thread", original, config)).toBeUndefined();
+  expect(acpResumeOwner(undefined, "fixture-thread", socket({} as typeof scope).acpResumeConnection, config)).toBeUndefined();
+  releaseConnectionReplayScope(scope);
+  expect(acpResumeOwner(undefined, "fixture-thread", original, config)).toBeUndefined();
+  expect(retained.signal.aborted).toBe(true);
+  expect(acpResumeOwner(undefined, "fixture-thread", reconnect, config)).toBeDefined();
+});
+
+test("an explicit continuation or new history retires only its prior ACP socket generation", () => {
+  const headers = new Headers({ "thread-id": "fixture-thread" });
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const socket = () => buildResponsesWsData(headers, admission, undefined, undefined, undefined, undefined, mintConnectionReplayScope("fixture-thread"));
+  const data = socket();
+  const other = socket();
+  for (const frame of [{ conversation: "fixture-conversation" }, { previous_response_id: "fixture-response" }, { stream_id: "fixture-stream" }]) {
+    const previous = acpResumeConnectionForFrame(data, {}, headers)!;
+    expect(acpResumeConnectionForFrame(data, frame, headers)).toBeUndefined();
+    expect(previous.lifetime.signal.aborted).toBe(true);
+    expect(acpResumeConnectionForFrame(data, {}, headers)?.id).not.toBe(previous.id);
+  }
+  const previous = data.acpResumeConnection!;
+  const fresh = acpResumeConnectionForFrame(data, {
+    client_metadata: { "x-codex-turn-metadata": JSON.stringify({ history_initialization: "New" }) },
+  }, headers);
+  expect(previous.lifetime.signal.aborted).toBe(true);
+  expect(fresh?.id).not.toBe(previous.id);
+  expect(other.acpResumeConnection?.lifetime.signal.aborted).toBe(false);
+});
+
+test("only a new-history WebSocket warmup retires the prior ACP conversation before it completes", () => {
+  const thread = "fixture-thread";
+  const data = buildResponsesWsData(new Headers({ "thread-id": thread }), { kind: "loopback", source: "loopback" },
+    undefined, undefined, undefined, undefined, mintConnectionReplayScope(thread));
+  const original = data.acpResumeConnection!;
+  const completed: AbortSignal[] = [];
+  const handler = createWebsocketHandler({ config: loopbackConfig(), deps: {} } as Parameters<typeof createWebsocketHandler>[0]);
+  const socket = {
+    data, readyState: 1, send(text: string) {
+      if (JSON.parse(text).type === "response.completed") completed.push(data.acpResumeConnection!.lifetime.signal);
+      return 1;
+    },
+  } as unknown as Parameters<typeof handler.message>[0];
+  const warmup = { type: "response.create", generate: false, model: "fixture-model" };
+  handler.message(socket, JSON.stringify(warmup));
+  expect(data.acpResumeConnection).toBe(original);
+  handler.message(socket, JSON.stringify({ ...warmup, client_metadata: { "x-codex-turn-metadata": JSON.stringify({ history_initialization: "New" }) } }));
+  const fresh = data.acpResumeConnection!;
+  expect(original.lifetime.signal.aborted).toBe(true);
+  expect(fresh.lifetime.signal.aborted).toBe(false);
+  handler.message(socket, JSON.stringify(warmup));
+  expect(completed).toEqual([original.lifetime.signal, fresh.lifetime.signal, fresh.lifetime.signal]);
+  expect(data.acpResumeConnection).toBe(fresh);
+});
+
+test.each([false, true])("closing a socket retires its ACP owner before turn cancellation (authenticated=%s)", authenticated => {
+  const thread = "fixture-thread";
+  const headers = new Headers({ "thread-id": thread });
+  const admission = { kind: "loopback", source: "loopback" } as const;
+  const config = loopbackConfig();
+  if (!authenticated) config.apiKeys = [];
+  const principal = authenticated
+    ? resolveContextPrincipal(request({ "x-api-key": config.apiKeys![0]!.key }), config, admission)
+    : undefined;
+  const data = () => buildResponsesWsData(headers, admission, undefined, undefined, undefined, undefined,
+    authenticated ? undefined : mintConnectionReplayScope(thread), principal);
+  const first = data();
+  const other = data();
+  const retired = acpResumeOwner(principal, thread, first.acpResumeConnection, config)!;
+  const live = acpResumeOwner(principal, thread, other.acpResumeConnection, config)!;
+  const cancelledWith: boolean[] = [];
+  first.cancel = () => { cancelledWith.push(retired.signal.aborted); };
+  const handler = createWebsocketHandler({ config, deps: {} } as Parameters<typeof createWebsocketHandler>[0]);
+  const socket = (value: typeof first) => ({ data: value, readyState: 3 }) as Parameters<typeof handler.close>[0];
+  expect(retired.signal.aborted).toBe(false);
+  handler.close(socket(first), 1000, "fixture closed");
+  // Observe the captured signals directly: an owner lookup can itself retire stale authority.
+  expect(retired.signal.aborted).toBe(true);
+  expect(cancelledWith).toEqual([true]);
+  expect(live.signal.aborted).toBe(false);
+  expect(first.replayScope).toBeUndefined();
+  handler.close(socket(other), 1000, "fixture cleanup");
+});
 
 // The admission path already knew WHICH key matched and threw it away. These
 // tests pin two things at once: the id now survives, and no admission decision
@@ -587,5 +785,121 @@ describe("durable structural replay principal", () => {
     const first=resolveDurableReplayPrincipal(request({"x-opencodex-api-key":"ocx_data_firstsecret"}),config,admission,signing);
     expect(resolveDurableReplayPrincipal(request({"x-opencodex-api-key":"ocx_data_secondsecret"}),config,admission,signing)).not.toBe(first);
     expect(resolveDurableReplayPrincipal(request({"x-opencodex-api-key":"ocx_data_firstsecret"}),config,admission,new Uint8Array(32).fill(18))).not.toBe(first);
+  });
+});
+
+describe("a repeated new-history marker within one Codex turn (#9734)", () => {
+  afterEach(() => clearKeptCursorSessionsForTests());
+
+  const TURN = "fixture-turn";
+  const turnFields = { thread_id: ACP_THREAD, turn_id: TURN, request_kind: "turn", history_initialization: "new" };
+  const newTurn = (extra: Record<string, unknown> = {}, frame: Record<string, unknown> = {}) =>
+    ({ ...frame, client_metadata: turnMetadata({ ...turnFields, ...extra }) });
+
+  test("keeps the generation, so the next tool round can claim the session the previous round kept", () => {
+    const data = acpLoopbackSocket();
+    const original = acpResumeConnectionForFrame(data, {}, acpHeaders())!;
+    const first = acpResumeConnectionForFrame(data, newTurn(), acpHeaders())!;
+    expect(original.lifetime.signal.aborted).toBe(true);
+    expect(first.id).not.toBe(original.id);
+    const owner = acpOwnerOf(first)!;
+    const mismatched = keptAcpSession(owner);
+    for (const round of [newTurn(), newTurn({ history_initialization: "New" })]) {
+      expect(acpResumeConnectionForFrame(data, round, acpHeaders())).toBe(first);
+      expect(owner.signal.aborted).toBe(false);
+    }
+    const nextOwner = acpOwnerOf(data.acpResumeConnection)!;
+    expect(nextOwner.key).toBe(owner.key);
+    // The kept session still has to match the continuation itself.
+    const changedSystem = { ...mismatched.followUp, context: { ...mismatched.followUp.context, systemPrompt: ["changed instructions"] } };
+    expect(takeKeptSession({ ...changedSystem, _acpResumeOwner: nextOwner }, mismatched.followUp.modelId)).toBeUndefined();
+    // Cursor retires a mismatched workspace rather than keeping it available for another attempt.
+    const kept = keptAcpSession(owner);
+    expect(takeKeptSession({ ...kept.followUp, _acpResumeOwner: nextOwner }, kept.followUp.modelId)?.workspace).toBe(kept.workspace);
+    expect(kept.removals()).toBe(0);
+  });
+
+  // [case, first frame, second frame, whether the second frame continues nothing]
+  const rotating: Array<[string, Record<string, unknown>, Record<string, unknown>, boolean]> = [
+    ["a changed turn id", newTurn(), newTurn({ turn_id: "fixture-turn-2" }), false],
+    ["a missing turn id", newTurn({ turn_id: undefined }), newTurn({ turn_id: undefined }), false],
+    ["a blank turn id", newTurn({ turn_id: "  " }), newTurn({ turn_id: "  " }), false],
+    ["a padded turn id", newTurn({ turn_id: ` ${TURN} ` }), newTurn({ turn_id: ` ${TURN} ` }), false],
+    ["a non-string turn id", newTurn({ turn_id: 7 }), newTurn({ turn_id: 7 }), false],
+    ["fork metadata on the repeat", newTurn(), newTurn({ forked_from_thread_id: "fixture-parent" }), false],
+    ["fork metadata on both frames", newTurn({ forked_from_thread_id: "fixture-parent" }), newTurn({ forked_from_thread_id: "fixture-parent" }), false],
+    ["turn metadata without a thread", newTurn({ thread_id: undefined }), newTurn({ thread_id: undefined }), false],
+    ["a non-turn request kind", newTurn({ request_kind: "compaction" }), newTurn({ request_kind: "compaction" }), false],
+    ["a capitalized request kind", newTurn({ request_kind: "Turn" }), newTurn({ request_kind: "Turn" }), false],
+    ["a missing request kind", newTurn({ request_kind: undefined }), newTurn({ request_kind: undefined }), false],
+    ["another thread", newTurn(), newTurn({ thread_id: "other-thread" }), true],
+    ["a conflicting top-level thread", newTurn(), { client_metadata: { thread_id: "other-thread", ...turnMetadata(turnFields) } }, true],
+    ["an explicit previous response", newTurn(), newTurn({}, { previous_response_id: "fixture-response" }), true],
+    ["a conversation", newTurn(), newTurn({}, { conversation: "fixture-conversation" }), true],
+    ["a stream id", newTurn(), newTurn({}, { stream_id: "fixture-stream" }), true],
+  ];
+  test.each(rotating)("after %s the repeated marker still retires the retained session", async (_name, first, second, alternate) => {
+    const data = acpLoopbackSocket();
+    const owner = acpOwnerOf(acpResumeConnectionForFrame(data, first, acpHeaders()))!;
+    const kept = keptAcpSession(owner);
+    const next = acpResumeConnectionForFrame(data, second, acpHeaders());
+    expect(owner.signal.aborted).toBe(true);
+    await kept.removed;
+    expect(kept.removals()).toBe(1);
+    if (alternate) expect(next).toBeUndefined();
+    else expect(acpOwnerOf(next)!.key).not.toBe(owner.key);
+    const successor = acpOwnerOf(data.acpResumeConnection)!;
+    expect(takeKeptSession({ ...kept.followUp, _acpResumeOwner: successor }, kept.followUp.modelId)).toBeUndefined();
+  });
+
+  test("an intervening frame clears the recorded turn, so a later marker of that turn starts fresh", async () => {
+    const data = acpLoopbackSocket();
+    const first = acpResumeConnectionForFrame(data, newTurn(), acpHeaders())!;
+    expect(acpResumeConnectionForFrame(data, newTurn({ history_initialization: undefined }), acpHeaders())).toBe(first);
+    const owner = acpOwnerOf(first)!;
+    const kept = keptAcpSession(owner);
+    expect(acpResumeConnectionForFrame(data, newTurn(), acpHeaders())).not.toBe(first);
+    expect(owner.signal.aborted).toBe(true);
+    await kept.removed;
+    expect(kept.removals()).toBe(1);
+  });
+
+  test("a Link frame gets no generation even for the recorded turn", () => {
+    const data = acpLoopbackSocket();
+    const first = acpResumeConnectionForFrame(data, newTurn(), acpHeaders())!;
+    data.link = {} as NonNullable<WsData["link"]>;
+    expect(acpResumeConnectionForFrame(data, newTurn(), acpHeaders())).toBeUndefined();
+    expect(first.lifetime.signal.aborted).toBe(false);
+  });
+
+  test("each socket records its own turn", () => {
+    const a = acpLoopbackSocket();
+    const b = acpLoopbackSocket();
+    const aFirst = acpResumeConnectionForFrame(a, newTurn(), acpHeaders())!;
+    const bOriginal = b.acpResumeConnection!;
+    const bFirst = acpResumeConnectionForFrame(b, newTurn(), acpHeaders())!;
+    expect(bOriginal.lifetime.signal.aborted).toBe(true);
+    expect(bFirst.id).not.toBe(aFirst.id);
+    expect(aFirst.lifetime.signal.aborted).toBe(false);
+    expect(acpResumeConnectionForFrame(a, newTurn(), acpHeaders())).toBe(aFirst);
+    expect(acpResumeConnectionForFrame(b, newTurn(), acpHeaders())).toBe(bFirst);
+  });
+
+  test("a new-history warmup records its turn before the handler answers it", () => {
+    const data = acpLoopbackSocket();
+    const original = data.acpResumeConnection!;
+    const handler = createWebsocketHandler({ config: loopbackConfig(), deps: {} } as Parameters<typeof createWebsocketHandler>[0]);
+    const socket = { data, readyState: 1, send: () => 1 } as unknown as Parameters<typeof handler.message>[0];
+    const warmup = { type: "response.create", generate: false, model: "fixture-model" };
+    handler.message(socket, JSON.stringify(newTurn({}, warmup)));
+    const fresh = data.acpResumeConnection!;
+    expect(original.lifetime.signal.aborted).toBe(true);
+    handler.message(socket, JSON.stringify(newTurn({}, warmup)));
+    expect(data.acpResumeConnection).toBe(fresh);
+    expect(fresh.lifetime.signal.aborted).toBe(false);
+    handler.message(socket, JSON.stringify(warmup));
+    handler.message(socket, JSON.stringify(newTurn({}, warmup)));
+    expect(fresh.lifetime.signal.aborted).toBe(true);
+    expect(data.acpResumeConnection).not.toBe(fresh);
   });
 });
