@@ -923,9 +923,9 @@ without an active conversation owner, and persistent/resumable sessions with `--
 - **Prerequisites:** `npm install -g @anthropic-ai/claude-code`, then sign in once with `claude`
   (or `claude setup-token`). The CLI uses the machine's own Claude Code sign-in (the macOS Keychain
   entry, or `~/.claude/.credentials.json` elsewhere).
-- **No credential stored:** this row holds no API key. Quota preflight reads the CLI sign-in token
-  in memory and sends it only to Anthropic's usage endpoint. OpenCodex does not store that token or
-  inject it into CLI inference requests. The CLI owns the login and bills the account itself. A CLI that is not signed in
+- **No credential stored:** OpenCodex checks the subscription sign-in with `claude auth status`.
+  For subscription sign-in and quota checks, OpenCodex never reads tokens, credential files or
+  the keychain, or contacts Anthropic directly, even if a check fails. The CLI owns the login and billing. A CLI that is not signed in
   fails the turn with a sign-in error naming the command, instead of a generic `401`.
   Classification follows the same fact: the preset is a keyless key row (`keyOptional`), so it needs
   no API key and no key field is offered for it. An API key saved on this row by other means is never
@@ -942,12 +942,13 @@ without an active conversation owner, and persistent/resumable sessions with `--
   OpenCodex runs as, so every request routed through this row — from any client of the proxy —
   spends that one Claude account. There is no per-client account, no pooling and no multiplexing;
   giving several people their own Claude usage needs one proxy user per sign-in.
-- **Subscription usage:** the Providers workspace shows the plan's 5-hour, weekly and model-scoped
-  windows from the last usage check OpenCodex recorded before a turn, for the account Claude Code is
-  signed in to now. Opening the page never probes or launches the CLI, and **Refresh all quotas**
-  re-reads the local sign-in and that recorded observation rather than Anthropic's endpoint. After a
-  sign-out or account switch the previous account's row disappears on **Refresh all quotas**, and
-  within a minute otherwise; a newly signed-in account shows nothing until its first Claude turn.
+- **Subscription usage:** before a turn and when loading quotas in Providers, OpenCodex asks
+  Claude Code for `/usage` in an isolated, noninteractive process. Checks share a one-minute cache.
+  After switching accounts, choose **Refresh all quotas** to check the current sign-in and usage
+  immediately, without sending a chat request. Older CLIs may lack the experimental usage report.
+  If the check fails, quota is unknown, not zero or confirmed available. The CLI decides whether
+  a turn can proceed unless a recorded cooldown still applies. The separate Anthropic OAuth provider
+  keeps its own quota checks and is never a fallback for this check.
 - **Input media:** the row advertises text and image input. The stable replay sends native image
   blocks directly through the official CLI, following the labelled message they belong to. This
   includes multiple attachments, retained historical images and images returned by client tools. Text and images retain their order within each message.
@@ -991,8 +992,7 @@ without an active conversation owner, and persistent/resumable sessions with `--
   only the client's selected tools (the same bridge CodeBuddy uses). The CLI captures the call and
   the turn ends there; approval, sandboxing, execution and the returned result stay with Codex,
   Pi, or another client. Built-in tools and every other MCP server remain disabled.
-- **Subscription limits and paid usage:** OpenCodex checks Anthropic's usage endpoint using
-  the CLI's own sign-in. Measured 5-hour, weekly and model-specific exhaustion is cached for at
+- **Subscription limits and paid usage:** Measured 5-hour, weekly and model-specific exhaustion is cached for at
   most a minute, so a top-up or subscription reset can be detected before the old reset date.
   When extra usage is explicitly enabled without an exhausted reported cap, the official CLI
   decides whether the wallet and spending limit permit the request. OpenCodex does not infer a

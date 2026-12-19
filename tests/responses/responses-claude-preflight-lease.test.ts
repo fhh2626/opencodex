@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderAdapter } from "../../src/adapters/base";
 import type { AdapterEvent, OcxConfig, OcxProviderConfig } from "../../src/types";
-import { setClaudeUsagePreflightForTests } from "../../src/adapters/claude-cli/usage-admission";
+import { currentClaudeIdentityKey, setClaudeIdentityForTests, setClaudeUsagePreflightForTests } from "../../src/adapters/claude-cli/usage-admission";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -52,19 +52,20 @@ beforeEach(() => {
 });
 afterEach(() => {
   setClaudeUsagePreflightForTests();
+  setClaudeIdentityForTests();
   release?.();
   if (originalHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = originalHome;
   removeTreeWithRetry(home);
 });
 
-async function send(input: unknown = "hello"): Promise<Response> {
+async function send(input: unknown = "hello", stream = false): Promise<Response> {
   const config = { port: 0, defaultProvider: "claude-cli", providers: {
     "claude-cli": { adapter: "claude-cli", baseUrl: "https://api.anthropic.com", authMode: "key", selectedModels: ["claude-sonnet-5-5"] },
   } } as OcxConfig;
   return handleResponses(new Request("http://localhost/v1/responses", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "claude-cli/claude-sonnet-5-5", input, stream: false }),
+    body: JSON.stringify({ model: "claude-cli/claude-sonnet-5-5", input, stream }),
   }), config, { model: "", provider: "" });
 }
 
@@ -104,6 +105,24 @@ test("an exhausted preflight hands the probe lease back and refuses with 429", a
   setClaudeUsagePreflightForTests(async () => ({ state: "exhausted", checkedAt: Date.now(), resetAt: Date.now() + 60_000, message: "exhausted" }));
   const res = await send();
   expect(res.status).toBe(429);
+  expect(released).toBeGreaterThanOrEqual(1);
+  expect(turns).toBe(0);
+});
+
+test("streaming preflight checks the switched account before committing SSE", async () => {
+  let key = "a".repeat(64), probes = 0;
+  setClaudeIdentityForTests(() => ({ key }), async () => {
+    probes++;
+    return { updatedAt: Date.now(), weeklyPercent: 100, weeklyResetAt: Date.now() + 60_000 };
+  });
+  expect(await currentClaudeIdentityKey()).toBe(key);
+  key = "b".repeat(64);
+  const res = await send("hello", true);
+  const body = await res.text();
+  expect(res.status).toBe(429);
+  expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
+  expect(body).toContain("claude_subscription_cooldown");
+  expect(probes).toBe(1);
   expect(released).toBeGreaterThanOrEqual(1);
   expect(turns).toBe(0);
 });

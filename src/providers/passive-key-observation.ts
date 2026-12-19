@@ -234,7 +234,7 @@ export function listPassiveKeyLimits(config: OcxConfig) {
   const result: Array<{ provider: string; keyId: string; model: string; windows: ReturnType<typeof passiveKeyLimits.get> }> = [];
   const home = getConfigDir();
   for (const [name, provider] of Object.entries(config.providers)) {
-    if (provider.disabled || (provider.authMode !== undefined && provider.authMode !== "key")) continue;
+    if (provider.disabled || provider.adapter === "claude-cli" || (provider.authMode !== undefined && provider.authMode !== "key")) continue;
     let vendor: PassiveKeyProvider | undefined;
     try { vendor = destinations.get(new URL(provider.baseUrl).origin); } catch { continue; }
     if (!vendor) continue;

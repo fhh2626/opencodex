@@ -61,11 +61,9 @@ import {
 import {
   fetchAnthropicQuota,
   fetchChatGptForwardQuota,
-  fetchClaudeCliObservedQuota, heldClaudeCliObservedQuota, refreshHeldClaudeCliReports,
-  refreshClaudeCliSignIn,
-  fetchCursorQuota,
-  fetchKiroQuota,
-  fetchMuseKeyQuota,
+  fetchClaudeCliObservedQuota, heldClaudeCliObservedQuota,
+  refreshClaudeCliUsage, refreshHeldClaudeCliReports,
+  fetchCursorQuota, fetchKiroQuota, fetchMuseKeyQuota,
   fetchPassiveProviderQuota,
   fetchXaiQuota,
 } from "./quota/vendor-probes-oauth";
@@ -206,7 +204,8 @@ function notifyProviderQuotaSnapshot(
   // Resolved here, synchronously, while the identity is still the one that produced these
   // reports.
   // Claude CLI rows are display-only: one reset key would span every account that signs in.
-  const current = captureObservationAuthority(config, reports), observations = reports.filter(report => config.providers[report.provider]?.adapter !== "claude-cli").map(report => ({
+  const tracked = reports.filter(report => config.providers[report.provider]?.adapter !== "claude-cli");
+  const current = captureObservationAuthority(config, tracked), observations = tracked.map(report => ({
     report,
     scope: report.provider,
     accountKey: providerObservationAccountKey(report.provider, config, report),
@@ -237,46 +236,46 @@ export async function fetchProviderQuotaReports(config: OcxConfig, forceRefresh 
   // A passive read (a Remote Link Child's, #6959) shows the held reports and starts nothing.
   if (isPassiveRead()) { const held = heldProviderQuotaReports(config); return { ...held, reports: refreshHeldClaudeCliReports(config, held.reports) }; }
   // A Pool report's cache signature and provider fetch must share one account snapshot.
-  // Preserve force semantics when deciding whether that snapshot refreshes upstream data.
-  const prefetchedCodexSnapshot = hasCodexPoolProvider(config)
-    ? listCodexAuthAccountsSnapshot(config, forceRefresh)
-    : undefined;
+  const prefetchedCodexSnapshot = hasCodexPoolProvider(config) ? listCodexAuthAccountsSnapshot(config, forceRefresh) : undefined;
+  // Start the dashboard's Claude budget alongside the pool read, not after the cache key resolves.
+  const poolRefresh = prefetchedCodexSnapshot ? refreshClaudeCliUsage(config, forceRefresh) : undefined;
   const keyCandidate = cacheKeyWithAggregationState(config, prefetchedCodexSnapshot);
   const key = typeof keyCandidate === "string" ? keyCandidate : await keyCandidate;
   const writerGeneration = captureConfigGeneration();
   const providerEpochs = captureProviderReportEpochs();
-  const claudeSignIn = forceRefresh ? undefined : refreshClaudeCliSignIn(config);
-  if (claudeSignIn) await claudeSignIn;
-  const now = Date.now();
-  // The cache fast path must not extend a preserved last-good row past its 30-minute bound:
-  // a row preserved at age 29:59 plus a full 5-minute TTL would otherwise serve until ~35min.
-  // An OBSERVED row is exempt: it carries the observation time, which is older than the bound
-  // by construction and never becomes fresher on its own. Without the exemption a single
-  // configured passive provider makes this predicate permanently false, so every dashboard
-  // poll re-probes every OTHER provider upstream instead of serving the 5-minute cache.
-  const currentCache = getProviderQuotaReportCache();
-  // The cache key is a cheap discriminator, not an identity: the stored response is
-  // re-validated against this caller's configuration before it is served.
-  const cacheFresh = currentCache && currentCache.key === key && now - currentCache.ts < CACHE_TTL_MS
-    && currentCache.response.reports.every(item =>
-      (item.observed === true || now - item.updatedAt < LAST_GOOD_MAX_AGE_MS)
-      && (config.providers[item.provider]?.adapter === "claude-cli" || isProviderQuotaReportCurrent(item)) && keyReportCredentialCurrent(item, config.providers[item.provider]));
-  if (!forceRefresh && cacheFresh) {
-    const response = currentCache!.response, reports = refreshHeldClaudeCliReports(config, response.reports);
+  const requestedAt = Date.now();
+  // The five-minute cache must not extend a preserved row past its 30-minute last-good bound.
+  // Passive observations keep their original timestamp. Expiring them here would force every
+  // dashboard poll to re-probe unrelated providers.
+  function freshResponse(now: number) {
+    const cache = getProviderQuotaReportCache();
+    if (cache?.key === key && requestedAt - cache.ts < CACHE_TTL_MS
+      && cache.response.reports.every(item =>
+        (item.observed === true || now - item.updatedAt < LAST_GOOD_MAX_AGE_MS)
+        && (config.providers[item.provider]?.adapter === "claude-cli" || isProviderQuotaReportCurrent(item)) && keyReportCredentialCurrent(item, config.providers[item.provider]))) return cache.response;
+  }
+  // Start known misses concurrently. Revalidate owners and age after any Claude wait, not TTL.
+  const candidate = forceRefresh ? undefined : freshResponse(requestedAt);
+  const refresh = candidate ? poolRefresh ?? refreshClaudeCliUsage(config) : undefined;
+  const checked = refresh ? await refresh : undefined;
+  const response = refresh ? freshResponse(Date.now()) : candidate;
+  if (response) {
+    const reports = refreshHeldClaudeCliReports(config, response.reports, checked);
     return reports === response.reports ? response : { ...response, reports };
   }
   const joinable = inflight.get(key);
   if (!forceRefresh && joinable && joinable.epoch === invalidationEpoch) return validateJoinedReports(await joinable.promise, config);
-  // A forced probe takes commit authority: older in-flight probes must not overwrite its result.
-  if (forceRefresh) bumpProviderQuotaInvalidationEpoch();
+  if (forceRefresh) bumpProviderQuotaInvalidationEpoch(); // Older probes lose commit authority.
   const epoch = invalidationEpoch;
 
   const promise = (async (): Promise<ProviderQuotaResponse> => {
+    const claudeUsage = refresh ?? poolRefresh ?? refreshClaudeCliUsage(config, forceRefresh);
     const previousCache = getProviderQuotaReportCache();
     const previous = previousCache && previousCache.key === key ? previousCache.response.reports : [];
     const probeResults = await Promise.all(
-      Object.entries(config.providers).map(([name, provider]) => collectOwnedReport(name, provider, () => maybeFetchProviderQuota(name, provider, config, forceRefresh, prefetchedCodexSnapshot))),
+      Object.entries(config.providers).map(([name, provider]) => provider.adapter === "claude-cli" ? null : collectOwnedReport(name, provider, () => maybeFetchProviderQuota(name, provider, config, forceRefresh, prefetchedCodexSnapshot))),
     );
+    const acceptsClaude = checked ?? (claudeUsage ? await claudeUsage : undefined);
     await providerQuotaBeforePublishForTests?.();
     let commitKey: string | null = null;
     if (epoch === invalidationEpoch) {
@@ -285,7 +284,7 @@ export async function fetchProviderQuotaReports(config: OcxConfig, forceRefresh 
     }
     // Reconcile both rows and empty results after all awaits against the last recorded sign-in.
     Object.entries(config.providers).forEach(([name, provider], index) => {
-      if (provider.adapter === "claude-cli" && provider.disabled !== true) { const held = heldClaudeCliObservedQuota(name); if (held && typeof held !== "symbol") captureReportOwner(name, provider)(held); probeResults[index] = held; }
+      if (provider.adapter === "claude-cli" && provider.disabled !== true) { const held = heldClaudeCliObservedQuota(name, acceptsClaude); if (held && typeof held !== "symbol") captureReportOwner(name, provider)(held); probeResults[index] = held; }
     });
     const fresh = probeResults.filter((item): item is ProviderQuotaReport => (
       item !== null && item !== TERMINAL_QUOTA_FAILURE && item !== AUTHORITATIVE_EMPTY_QUOTA

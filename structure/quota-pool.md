@@ -53,7 +53,9 @@ reads, not added to the response path.
   sign-out or account switch it keeps the previous account's row until the Home's dashboard or a turn
   records the new sign-in, and after a restart (no identity recorded yet) it has no row until such a
   read, and then only if that account has a snapshot. A parsed CLI limit refusal is a `custom`
-  window `refusal` with `exhausted: true` and source `estimated`. Claude pooled windows come only
+  window `refusal` with `exhausted: true` and source `estimated`. A retained live deadline with
+  its observation time still supplies this window when the account returns, without importing
+  another account's measurements or marking usage fresh. Claude pooled windows come only
   from the current account row; a held report cannot substitute when that row is absent, including
   when the recorded identity changes while another source is being assembled.
 - Provider reports: `heldProviderQuotaReports`, the reports the Home last published. They are the

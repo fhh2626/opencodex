@@ -1,6 +1,5 @@
-import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig } from "../../types";
@@ -8,14 +7,16 @@ import type { AdapterRequest, ProviderAdapter } from "../base";
 import { mapReasoningEffort } from "../../reasoning-effort";
 import { modelIdWithoutBracketSuffix } from "../../lib/model-suffix";
 import { buildSystemPrompt } from "../coding-agent/protocol";
-import { baseScopedEnv, runCodingAgentTurn, type CodingAgentDeps, type CodingAgentFailure, type CodingAgentToolBridgeInput } from "../coding-agent/turn";
-import { isBatchDispatcher, whichFromPath, type WhichFn } from "../coding-agent/profile";
+import { runCodingAgentTurn, type CodingAgentDeps, type CodingAgentFailure, type CodingAgentToolBridgeInput } from "../coding-agent/turn";
+import { buildChildEnv, findClaudeCliBinary } from "./child";
+export { buildChildEnv, findClaudeCliBinary, CLAUDE_CLI_QUIET_ENV } from "./child";
 import {
   buildCodeBuddyToolBridge,
   CODEBUDDY_MCP_SERVER_NAME,
   CODEBUDDY_TOOL_LIMITS,
 } from "../codebuddy/tool-bridge";
 import { CLAUDE_CLI_PROFILES, type ClaudeCliProfile } from "./profiles";
+import { claudeSignedInIdentity } from "../../providers/claude-cli-usage-state";
 import { checkClaudeUsageAdmission, containsClaudeResetClock, recordClaudeUsageRefusal, type ClaudeAdmission } from "./usage-admission";
 import { buildStableClaudeConversationInput, CLAUDE_REPLAY_SYSTEM_PROMPT, stableClaudeToolBridge } from "./stable-replay";
 import { parseValidAutoCompactWindow } from "./stream-control";
@@ -53,94 +54,6 @@ export interface ClaudeBuildArgsOptions {
 }
 
 const CLAUDE_CLI_VALID_EFFORTS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max"]);
-
-function nativeClaudeInstallCandidates(userHome: string, platform: NodeJS.Platform): string[] {
-  const exe = platform === "win32" ? "claude.exe" : "claude";
-  return [
-    join(userHome, ".local", "bin", exe),
-    join(userHome, ".claude", "local", exe),
-  ];
-}
-
-/** Native Claude Code installs under the account's home even when a service has an old PATH. */
-export function findClaudeCliBinary(
-  candidate: string,
-  pathLookup: WhichFn = whichFromPath,
-  userHome = homedir(),
-  platform: NodeJS.Platform = process.platform,
-): string | undefined {
-  const onPath = pathLookup(candidate);
-  if (candidate !== "claude") return onPath;
-  if (onPath && !(platform === "win32" && isBatchDispatcher(onPath))) return onPath;
-  for (const nativePath of nativeClaudeInstallCandidates(userHome, platform)) {
-    if (existsSync(nativePath)) return nativePath;
-  }
-  return onPath;
-}
-
-/**
- * Quiet the CLI's own outbound traffic.
- *
- * The spawned turn is infrastructure, not somebody's editor: nobody reads its usage metrics, its
- * crash reports describe a process the operator never launched by hand, and an auto-updater
- * swapping the binary underneath a running proxy is skew rather than a feature. The shared scoped
- * env inherits none of these keys, so these values are the ones the turn runs with.
- */
-export const CLAUDE_CLI_QUIET_ENV: Readonly<Record<string, string>> = {
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-  CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: "1",
-  CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
-  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
-  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
-  DISABLE_AUTOUPDATER: "1",
-  DISABLE_INSTALLATION_CHECKS: "1",
-  DISABLE_TELEMETRY: "1",
-  DISABLE_ERROR_REPORTING: "1",
-  DISABLE_FEEDBACK_COMMAND: "1",
-};
-
-/**
- * Build the scoped child-process environment for one Claude Code turn.
- *
- * No credential is layered here on purpose. Claude Code reads the operator's own sign-in (the
- * macOS Keychain entry, or `~/.claude/.credentials.json` elsewhere), which is exactly the property
- * this provider exists for: the token never enters OpenCodex's config, store, or a child
- * environment. The usage preflight (`./usage-admission.ts`) reads that sign-in in memory only, to
- * ask Anthropic's usage endpoint whether the subscription has room; nothing is imported or stored.
- *
- * The shared base env also drops every inherited `ANTHROPIC_*` variable, which is what keeps a
- * `claude` the operator already points at this proxy from looping back into it.
- *
- * `USER` and an optional `CLAUDE_CONFIG_DIR` are added back, and neither is a credential: the
- * config dir selects the CLI profile the usage preflight also reads, and the CLI resolves its own
- * sign-in by account name, so a scoped env without `USER` makes a signed-in machine answer "not
- * logged in". Measured with `claude auth status` under `env -i`: `USER` alone reports `loggedIn: true`,
- * `LOGNAME` alone or neither reports `loggedIn: false`.
- */
-export function buildChildEnv(
-  _profile: ClaudeCliProfile,
-  _apiKey: string,
-  options?: { resume?: boolean },
-): Record<string, string> {
-  const env: Record<string, string> = {
-    ...baseScopedEnv(),
-    ...CLAUDE_CLI_QUIET_ENV,
-    CLAUDE_CODE_ENTRYPOINT: "opencodex",
-  };
-  const user = process.env.USER;
-  if (user) env.USER = user;
-  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim();
-  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-  const autoCompactWindow = parseValidAutoCompactWindow(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
-  if (autoCompactWindow !== undefined) {
-    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(autoCompactWindow);
-  }
-  if (options?.resume) {
-    const inherited = process.env.MCP_CONNECTION_NONBLOCKING?.trim();
-    env.MCP_CONNECTION_NONBLOCKING = inherited === "0" || inherited === "1" ? inherited : "0";
-  }
-  return env;
-}
 
 /**
  * Build the headless Claude Code arguments for one turn.
@@ -310,6 +223,7 @@ export function createClaudeCliAdapter(provider: OcxProviderConfig, deps: Claude
         return;
       }
       const admission = await (deps.usageAdmission ?? checkClaudeUsageAdmission)(parsed.modelId);
+      const launchIdentity = claudeSignedInIdentity();
       if (admission.state === "exhausted") {
         emit({ type: "error", message: admission.message ?? "Claude subscription usage is exhausted; launches are paused until the reset.", status: 429, errorType: "rate_limit_error", code: "claude_subscription_cooldown", retryable: false });
         return;
@@ -368,7 +282,7 @@ export function createClaudeCliAdapter(provider: OcxProviderConfig, deps: Claude
         void Promise.resolve()
           .then(() => deps.usageRefusal
             ? deps.usageRefusal(refusalText, rateLimitResetAt)
-            : recordClaudeUsageRefusal(refusalText, {}, rateLimitResetAt))
+            : recordClaudeUsageRefusal(refusalText, {}, rateLimitResetAt, launchIdentity))
           .catch(() => {});
       };
 

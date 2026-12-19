@@ -25,7 +25,7 @@ const nativeMainReportGenerations = new WeakMap<ProviderQuotaReport, number>();
 export const accountReportCurrent = new WeakMap<ProviderQuotaReport, () => boolean>();
 const reportOwners = new WeakMap<ProviderQuotaReport, { name: string; signature: string; credentialBound: boolean }>();
 function ownerSignature(provider: OcxProviderConfig, credentialBound = false): string {
-  return createHash("sha256").update(JSON.stringify([provider.adapter, provider.baseUrl, provider.authMode ?? "key", credentialBound ? undefined : provider.apiKey, provider.disabled])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([provider.adapter, provider.baseUrl, provider.authMode ?? "key", credentialBound || provider.adapter === "claude-cli" ? undefined : provider.apiKey, provider.disabled])).digest("hex");
 }
 export function captureReportOwner(name: string, provider: OcxProviderConfig): (report: ProviderQuotaReport) => void {
   const owner = { name, signature: ownerSignature(provider), credentialBound: false };
@@ -41,7 +41,7 @@ function reportOwnerCurrent(report: ProviderQuotaReport, provider: OcxProviderCo
   const owner = reportOwners.get(report);
   // Only a key-authenticated report depends on the keychain value a passive read cannot verify.
   return !!owner && !!provider && !provider.disabled && owner.name === report.provider
-    && !(passive && (provider.authMode ?? "key") === "key" && isKeychainReference(provider.apiKey))
+    && !(passive && provider.adapter !== "claude-cli" && (provider.authMode ?? "key") === "key" && isKeychainReference(provider.apiKey))
     && owner.signature === ownerSignature(provider, owner.credentialBound);
 }
 /** The measured quota a reset detector should observe when the shown quota is an estimate (pooled rows). */
@@ -227,7 +227,7 @@ export function clearProviderQuotaCacheFor(provider: string): void {
 function cacheKey(config: OcxConfig): string {
   const providers = Object.entries(config.providers)
     .map(([name, provider]) => {
-      const resolvedKey = typeof provider.apiKey === "string"
+      const resolvedKey = provider.adapter !== "claude-cli" && typeof provider.apiKey === "string"
         ? resolveProviderApiKey(provider.apiKey)?.trim()
         : undefined;
       // The 8-char pool id is a cheap discriminator, not an identity: two keys can share it.

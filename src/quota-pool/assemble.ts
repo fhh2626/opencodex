@@ -284,12 +284,12 @@ function oauthAccounts(identity: QuotaPoolIdentity, provider: string, now: numbe
 function claudeCliAccounts(identity: QuotaPoolIdentity, provider: string, deps: QuotaPoolDeps, now: number): TrackedAccount[] {
   const signedIn = claudeSignedInIdentity();
   if (!signedIn) return [];
-  const observation = peekClaudeUsageObservation({ ...(deps.claudeUsageStatePath ? { statePath: deps.claudeUsageStatePath } : {}), identity: signedIn });
+  const observation = peekClaudeUsageObservation({ ...(deps.claudeUsageStatePath ? { statePath: deps.claudeUsageStatePath } : {}), identity: signedIn, now });
   if (!observation) return [];
   const windows = observation.quota ? providerQuotaWindows(observation.quota, "measured", now) : [];
   if (finite(observation.refusalUntil) && observation.refusalUntil > now) {
     const refusal = finish({ id: "refusal", kind: "custom", label: "Claude CLI limit", exhausted: true, resetMs: observation.refusalUntil },
-      "estimated", observation.checkedAt, now);
+      "estimated", observation.refusalAt ?? observation.checkedAt, now);
     if (refusal) windows.push(refusal);
   }
   return [{
